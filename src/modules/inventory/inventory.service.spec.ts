@@ -203,6 +203,148 @@ describe("InventoryService", () => {
   });
 
   describe("adjustStock", () => {
+    const setupAdjustment = (currentQuantity: number | null = 50) => {
+      mockPrisma.product.findUnique.mockResolvedValue({
+        id: BigInt(1),
+        name: "Item A",
+        baseUnitId: 1,
+      });
+      mockPrisma.warehouse.findFirst.mockResolvedValue({ id: 1 });
+
+      const tx = {
+        stockBalance: {
+          findFirst: jest.fn().mockResolvedValue(
+            currentQuantity === null
+              ? null
+              : { id: BigInt(10), quantity: currentQuantity },
+          ),
+          create: jest.fn().mockResolvedValue({ id: BigInt(11) }),
+          update: jest.fn().mockResolvedValue({ id: BigInt(10) }),
+        },
+        stockTransaction: {
+          create: jest.fn().mockResolvedValue({ id: BigInt(102) }),
+        },
+        product: {
+          update: jest.fn().mockResolvedValue({}),
+        },
+      };
+
+      mockPrisma.$transaction.mockImplementation(async (callback: any) => callback(tx));
+      return tx;
+    };
+
+    it("should add quantity and record positive delta", async () => {
+      const tx = setupAdjustment(10);
+
+      const res = await service.adjustStock({
+        productId: 1,
+        adjustmentType: StockAdjustmentType.ADD,
+        quantity: 7,
+        reason: "Found stock",
+      });
+
+      expect(res).toMatchObject({
+        adjustmentType: StockAdjustmentType.ADD,
+        previousStock: 10,
+        delta: 7,
+        newStock: 17,
+        referenceId: "Found stock",
+      });
+      expect(tx.stockBalance.update).toHaveBeenCalledWith({
+        where: { id: BigInt(10) },
+        data: { quantity: 17, version: { increment: 1 } },
+      });
+      expect(tx.stockTransaction.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            transactionType: "ADJUSTMENT_ADD",
+            unitQuantity: 7,
+            baseQuantity: 7,
+            referenceId: "Found stock",
+          }),
+        }),
+      );
+    });
+
+    it("should clamp subtraction at zero and record actual negative delta", async () => {
+      const tx = setupAdjustment(3);
+
+      const res = await service.adjustStock({
+        productId: 1,
+        adjustmentType: StockAdjustmentType.SUBTRACT,
+        quantity: 10,
+        reason: "Damaged stock",
+      });
+
+      expect(res).toMatchObject({
+        previousStock: 3,
+        delta: -3,
+        newStock: 0,
+      });
+      expect(tx.stockTransaction.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            transactionType: "ADJUSTMENT_SUB",
+            unitQuantity: 3,
+            baseQuantity: -3,
+          }),
+        }),
+      );
+    });
+
+    it("should create zero-balance row when setting stock for product without balance", async () => {
+      const tx = setupAdjustment(null);
+
+      const res = await service.adjustStock({
+        productId: 1,
+        warehouseId: 9,
+        adjustmentType: StockAdjustmentType.SET,
+        quantity: 12,
+      });
+
+      expect(res).toMatchObject({
+        previousStock: 0,
+        delta: 12,
+        newStock: 12,
+        warehouseId: 9,
+      });
+      expect(tx.stockBalance.create).toHaveBeenCalledWith({
+        data: {
+          productId: BigInt(1),
+          warehouseId: 9,
+          quantity: 12,
+          status: "ACTIVE",
+        },
+      });
+      expect(tx.stockBalance.update).not.toHaveBeenCalled();
+    });
+
+    it("should reject invalid adjustment quantities before opening transaction", async () => {
+      mockPrisma.product.findUnique.mockResolvedValue({
+        id: BigInt(1),
+        name: "Item A",
+        baseUnitId: 1,
+      });
+
+      await expect(
+        service.adjustStock({
+          productId: 1,
+          adjustmentType: StockAdjustmentType.SET,
+          quantity: -1,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.adjustStock({
+          productId: 1,
+          adjustmentType: StockAdjustmentType.SET,
+          quantity: Number.NaN,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    });
+
     it("should adjust stock with SET type correctly", async () => {
       mockPrisma.product.findUnique.mockResolvedValue({
         id: BigInt(1),

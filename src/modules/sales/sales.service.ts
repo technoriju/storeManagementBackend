@@ -730,6 +730,18 @@ export class SalesService {
                 },
               });
             }
+
+            await tx.stockTransaction.create({
+              data: {
+                productId: oldItem.productId,
+                warehouseId: oldWarehouseId,
+                transactionType: "SALE_UPDATE_REVERSAL",
+                referenceId: `SALE-${existing.id}`,
+                unitId: oldItem.productUnit?.unitId ?? null,
+                unitQuantity: Number(oldItem.quantity),
+                baseQuantity: oldBaseQty,
+              },
+            });
           }
         }
 
