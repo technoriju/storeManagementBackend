@@ -216,6 +216,18 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
         },
       });
 
+      expect(mockTx.stockTransaction.create).toHaveBeenCalledWith({
+        data: {
+          productId: 10n,
+          warehouseId: 1,
+          transactionType: "SALE_UPDATE_REVERSAL",
+          referenceId: `SALE-100`,
+          unitId: 1,
+          unitQuantity: 5,
+          baseQuantity: 5,
+        },
+      });
+
       // Verify sale items replaced
       expect(mockTx.saleItem.deleteMany).toHaveBeenCalledWith({ where: { saleId } });
       expect(mockTx.saleItem.createMany).toHaveBeenCalled();
