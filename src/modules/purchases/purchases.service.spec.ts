@@ -39,6 +39,7 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       findUnique: jest.fn(),
       update: jest.fn(),
       create: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     stockTransaction: {
       create: jest.fn(),
@@ -121,9 +122,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       });
 
       // Verifies stock balance is deducted: 30 - 10 = 20
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 20 },
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: -10 } },
       });
 
       // Verifies stock transaction recorded
@@ -207,15 +208,15 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       await service.update(purchaseId, updateDto);
 
       // Verify reverse old stock: 50 - 10 = 40
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 40 },
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: -10 } },
       });
 
       // Verify add new stock: 40 + 15 = 55
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 55 },
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: 15 } },
       });
 
       // Verify stock transaction recorded
@@ -280,9 +281,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       await service.remove(purchaseId);
 
       // Only net 6 (10 - 4 returned) should be deducted from stock: 26 - 6 = 20
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 20 },
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: -6 } },
       });
 
       expect(mockTx.stockTransaction.create).toHaveBeenCalledWith({
@@ -295,6 +296,36 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
           unitQuantity: -10,
           baseQuantity: -6,
         },
+      });
+    });
+  });
+
+  describe("stock on create depends on status (BUG-05)", () => {
+    const arrange = (status: string) => {
+      mockTx.product.findUnique.mockResolvedValue({ id: 10n, baseUnitId: 1, productUnits: [{ id: 1n, unitId: 1, conversionFactor: 1 }] });
+      mockTx.productUnit.findUnique.mockResolvedValue({ id: 1n, unitId: 1, conversionFactor: 1 });
+      mockTx.warehouse.findUnique.mockResolvedValue({ id: 1 });
+      mockTx.purchase.create.mockResolvedValue({ id: 401n, invoiceNumber: "PUR-401", status, grandTotal: 100, items: [] });
+      mockPrisma.purchase.findFirst.mockResolvedValue(null);
+    };
+    const dto = (status: string): any => ({
+      warehouseId: 1, purchaseDate: new Date().toISOString(), status, grandTotal: 100, paid: 0,
+      items: [{ productId: "10", quantity: 5, unitPrice: 20, total: 100 }],
+    });
+
+    it("a Pending purchase does not add stock", async () => {
+      arrange("Pending");
+      await service.create(dto("Pending")).catch(() => undefined);
+      expect(mockTx.stockBalance.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("a Received purchase adds stock once, atomically", async () => {
+      arrange("Received");
+      await service.create(dto("Received")).catch(() => undefined);
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledTimes(1);
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: 5 } },
       });
     });
   });

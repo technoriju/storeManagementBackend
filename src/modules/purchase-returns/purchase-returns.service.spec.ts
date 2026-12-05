@@ -33,6 +33,7 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       findUnique: jest.fn(),
       update: jest.fn(),
       create: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     stockTransaction: {
       create: jest.fn(),
@@ -46,6 +47,7 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
   const mockPrisma: any = {
     purchase: {
       findUnique: jest.fn(),
+      findFirst: jest.fn(),
     },
     purchaseReturn: {
       findFirst: jest.fn(),
@@ -80,7 +82,7 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
         paymentStatus: "Partial",
       };
 
-      mockPrisma.purchase.findUnique.mockResolvedValue(parentPurchase);
+      mockPrisma.purchase.findFirst.mockResolvedValue(parentPurchase);
 
       mockTx.product.findUnique.mockResolvedValue({
         id: 10n,
@@ -137,9 +139,9 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       await service.create(createDto);
 
       // Verify stock deducted: 20 - 3 = 17
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 17 },
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: -3 } },
       });
 
       // Verify stock transaction recorded
@@ -178,7 +180,7 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
     });
 
     it("should throw NotFoundException if parent purchase is not found", async () => {
-      mockPrisma.purchase.findUnique.mockResolvedValue(null);
+      mockPrisma.purchase.findFirst.mockResolvedValue(null);
       await expect(
         service.create({
           purchaseId: "999",
@@ -259,9 +261,9 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       });
 
       // Verify stock restored: 17 + 3 = 20
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 20 },
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: 3 } },
       });
 
       // Verify stock transaction recorded as PURCHASE_RETURN_CANCELLED

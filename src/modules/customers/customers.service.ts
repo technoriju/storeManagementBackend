@@ -117,7 +117,10 @@ export async function recalculateCustomerBalance(
           showPreviousBalance: true,
           saleDate: true,
           createdAt: true,
-          returns: { select: { totalAmount: true } },
+          returns: {
+            where: { deletedAt: null },
+            select: { totalAmount: true },
+          },
         },
       },
     },

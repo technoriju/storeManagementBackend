@@ -567,6 +567,7 @@ model Sale {
   warehouseId   Int?
   customerId    Int?
   invoiceNumber String   @unique
+  clientRequestId String? @unique
   saleDate      DateTime
   status        String   @default("COMPLETED")
 

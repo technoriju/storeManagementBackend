@@ -1,10 +1,11 @@
-import { IsNotEmpty, IsNumber, IsString, IsOptional } from "class-validator";
+import { IsNotEmpty, IsNumber, IsPositive, IsString, IsOptional } from "class-validator";
 import { ApiProperty } from "@nestjs/swagger";
 
 export class CreatePaymentDto {
   @ApiProperty({ description: "Payment amount", example: 100.5 })
   @IsNotEmpty()
   @IsNumber()
+  @IsPositive({ message: "amount must be greater than zero" })
   amount: number;
 
   @ApiProperty({ description: "Payment method (cash, upi, card, etc.)", example: "cash", required: false })

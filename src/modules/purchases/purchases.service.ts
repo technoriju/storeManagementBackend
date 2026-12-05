@@ -4,6 +4,12 @@ import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.se
 import { CreatePurchaseDto } from "./dto/create-purchase.dto";
 import { UpdatePurchaseDto } from "./dto/update-purchase.dto";
 import { recalculateSupplierBalance } from "../suppliers/suppliers.service";
+import {
+  applyStockDelta,
+  isStockedStatus,
+  round4,
+  strictStockEnabled,
+} from "../inventory/stock-ledger.helper";
 
 @Injectable()
 export class PurchasesService {
@@ -213,33 +219,15 @@ export class PurchasesService {
         include: { items: true },
       });
 
-      // 4. Handle Stock Updates in Base Unit (if warehouse resolved)
-      if (resolvedWarehouseId) {
+      // 4. Handle Stock Updates in Base Unit. Stock is received only for a stocked status;
+      //    a Pending/Ordered purchase must not add stock until it is marked Received.
+      if (resolvedWarehouseId && isStockedStatus(purchase.status)) {
         for (const item of resolvedItems) {
-          // Upsert StockBalance
-          const existingStock = await tx.stockBalance.findUnique({
-            where: {
-              productId_warehouseId: {
-                productId: item.productId,
-                warehouseId: resolvedWarehouseId,
-              },
-            },
+          await applyStockDelta(tx, {
+            productId: item.productId,
+            warehouseId: resolvedWarehouseId,
+            delta: item.baseQuantity,
           });
-
-          if (existingStock) {
-            await tx.stockBalance.update({
-              where: { id: existingStock.id },
-              data: { quantity: Number(existingStock.quantity) + item.baseQuantity },
-            });
-          } else {
-            await tx.stockBalance.create({
-              data: {
-                productId: item.productId,
-                warehouseId: resolvedWarehouseId,
-                quantity: item.baseQuantity,
-              },
-            });
-          }
 
           // Create StockTransaction
           await tx.stockTransaction.create({
@@ -767,29 +755,11 @@ export class PurchasesService {
             }
             const oldBaseQty = Number(oldItem.quantity) * oldConv;
 
-            const existingStock = await tx.stockBalance.findUnique({
-              where: {
-                productId_warehouseId: {
-                  productId: oldItem.productId,
-                  warehouseId: oldWarehouseId,
-                },
-              },
+            await applyStockDelta(tx, {
+              productId: oldItem.productId,
+              warehouseId: oldWarehouseId,
+              delta: -round4(oldBaseQty),
             });
-
-            if (existingStock) {
-              await tx.stockBalance.update({
-                where: { id: existingStock.id },
-                data: { quantity: Number(existingStock.quantity) - oldBaseQty },
-              });
-            } else {
-              await tx.stockBalance.create({
-                data: {
-                  productId: oldItem.productId,
-                  warehouseId: oldWarehouseId,
-                  quantity: -oldBaseQty,
-                },
-              });
-            }
 
             await tx.stockTransaction.create({
               data: {
@@ -808,29 +778,11 @@ export class PurchasesService {
         // 2. Add stock for new items
         if (isNewStocked && resolvedWarehouseId) {
           for (const newItem of resolvedItems) {
-            const existingStock = await tx.stockBalance.findUnique({
-              where: {
-                productId_warehouseId: {
-                  productId: newItem.productId,
-                  warehouseId: resolvedWarehouseId,
-                },
-              },
+            await applyStockDelta(tx, {
+              productId: newItem.productId,
+              warehouseId: resolvedWarehouseId,
+              delta: newItem.baseQuantity,
             });
-
-            if (existingStock) {
-              await tx.stockBalance.update({
-                where: { id: existingStock.id },
-                data: { quantity: Number(existingStock.quantity) + newItem.baseQuantity },
-              });
-            } else {
-              await tx.stockBalance.create({
-                data: {
-                  productId: newItem.productId,
-                  warehouseId: resolvedWarehouseId,
-                  quantity: newItem.baseQuantity,
-                },
-              });
-            }
 
             await tx.stockTransaction.create({
               data: {
@@ -887,15 +839,12 @@ export class PurchasesService {
           for (const oldItem of existing.items) {
             const conv = oldItem.productUnit?.conversionFactor ? Number(oldItem.productUnit.conversionFactor) : 1;
             const oldBaseQty = Number(oldItem.quantity) * conv;
-            const existingStock = await tx.stockBalance.findUnique({
-              where: { productId_warehouseId: { productId: oldItem.productId, warehouseId: oldWarehouseId } },
+            await applyStockDelta(tx, {
+              productId: oldItem.productId,
+              warehouseId: oldWarehouseId,
+              delta: -round4(oldBaseQty),
+              strict: strictStockEnabled(),
             });
-            if (existingStock) {
-              await tx.stockBalance.update({
-                where: { id: existingStock.id },
-                data: { quantity: Number(existingStock.quantity) - oldBaseQty },
-              });
-            }
             await tx.stockTransaction.create({
               data: {
                 productId: oldItem.productId,
@@ -918,19 +867,11 @@ export class PurchasesService {
           for (const oldItem of existing.items) {
             const conv = oldItem.productUnit?.conversionFactor ? Number(oldItem.productUnit.conversionFactor) : 1;
             const oldBaseQty = Number(oldItem.quantity) * conv;
-            const existingStock = await tx.stockBalance.findUnique({
-              where: { productId_warehouseId: { productId: oldItem.productId, warehouseId: resolvedWarehouseId } },
+            await applyStockDelta(tx, {
+              productId: oldItem.productId,
+              warehouseId: resolvedWarehouseId,
+              delta: round4(oldBaseQty),
             });
-            if (existingStock) {
-              await tx.stockBalance.update({
-                where: { id: existingStock.id },
-                data: { quantity: Number(existingStock.quantity) + oldBaseQty },
-              });
-            } else {
-              await tx.stockBalance.create({
-                data: { productId: oldItem.productId, warehouseId: resolvedWarehouseId, quantity: oldBaseQty },
-              });
-            }
             await tx.stockTransaction.create({
               data: {
                 productId: oldItem.productId,
@@ -1160,7 +1101,8 @@ export class PurchasesService {
       }
 
       const existingItems: any[] = (existing as any).items || [];
-      if (targetWarehouseId && existingItems.length > 0) {
+      // Only reverse stock this purchase actually added (stocked status)
+      if (isStockedStatus(existing.status) && targetWarehouseId && existingItems.length > 0) {
         for (const item of existingItems) {
           const convFactor = item.productUnit?.conversionFactor ? Number(item.productUnit.conversionFactor) : 1;
           const fullBaseQty = Number(item.quantity) * convFactor;
@@ -1172,29 +1114,12 @@ export class PurchasesService {
           }
 
           if (netBaseQtyToDeduct > 0) {
-            const existingStock = await tx.stockBalance.findUnique({
-              where: {
-                productId_warehouseId: {
-                  productId: item.productId,
-                  warehouseId: targetWarehouseId,
-                },
-              },
+            await applyStockDelta(tx, {
+              productId: item.productId,
+              warehouseId: targetWarehouseId,
+              delta: -round4(netBaseQtyToDeduct),
+              strict: strictStockEnabled(),
             });
-
-            if (existingStock) {
-              await tx.stockBalance.update({
-                where: { id: existingStock.id },
-                data: { quantity: Number(existingStock.quantity) - netBaseQtyToDeduct },
-              });
-            } else {
-              await tx.stockBalance.create({
-                data: {
-                  productId: item.productId,
-                  warehouseId: targetWarehouseId,
-                  quantity: -netBaseQtyToDeduct,
-                },
-              });
-            }
 
             // Create reversing StockTransaction
             await tx.stockTransaction.create({

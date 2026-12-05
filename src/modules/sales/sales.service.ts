@@ -4,15 +4,50 @@ import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.se
 import { CreateSaleDto } from "./dto/create-sale.dto";
 import { UpdateSaleDto } from "./dto/update-sale.dto";
 import { recalculateCustomerBalance } from "../customers/customers.service";
+import {
+  applyStockDelta,
+  isStockedStatus,
+  round4,
+  strictStockEnabled,
+} from "../inventory/stock-ledger.helper";
 
 @Injectable()
 export class SalesService {
   constructor(private prisma: PrismaService) {}
 
   async create(createSaleDto: CreateSaleDto) {
-    const { items, paymentAmount, paymentMethod, balanceAdjustment, ...saleData } = createSaleDto;
+    const { items, paymentAmount, paymentMethod, balanceAdjustment, clientRequestId, ...saleData } = createSaleDto as any;
 
-    const created = await this.prisma.$transaction(async (tx) => {
+    // Basic server-side sanity checks (amounts are still supplied by the client, see audit BUG-10)
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new BadRequestException("A sale must contain at least one item");
+    }
+    for (const it of items) {
+      if (!(Number(it.quantity) > 0)) throw new BadRequestException("Item quantity must be greater than zero");
+      if (Number(it.unitPrice) < 0 || Number(it.total) < 0) throw new BadRequestException("Item price/total cannot be negative");
+    }
+    for (const k of ["grandTotal", "subTotal", "paid", "due", "paymentAmount"]) {
+      const v = k === "paymentAmount" ? paymentAmount : (saleData as any)[k];
+      if (v !== undefined && v !== null && Number(v) < 0) {
+        throw new BadRequestException(`${k} cannot be negative`);
+      }
+    }
+
+    // Idempotency: a retried request with the same clientRequestId returns the sale already created
+    if (clientRequestId) {
+      const already = await this.prisma.sale.findFirst({ where: { clientRequestId, deletedAt: null } });
+      if (already) {
+        try {
+          return await this.findOne(already.id);
+        } catch (_) {
+          return this.formatSale(already);
+        }
+      }
+    }
+
+    let created: any;
+    try {
+    created = await this.prisma.$transaction(async (tx) => {
       // 1. Resolve product units and quantities
       const resolvedItems: any[] = [];
       for (const item of items) {
@@ -149,6 +184,7 @@ export class SalesService {
       const sale = await tx.sale.create({
         data: {
           invoiceNumber: saleData.invoiceNumber,
+          clientRequestId: clientRequestId || null,
           saleDate: new Date(saleData.saleDate),
           status: saleData.status || "COMPLETED",
           subTotal: Number(saleData.subTotal || 0),
@@ -183,39 +219,17 @@ export class SalesService {
         include: { items: true },
       });
 
-      // 4. Handle Stock Updates (Subtract for sale in base quantity if warehouse resolved)
-      if (resolvedWarehouseId) {
+      // 4. Handle Stock Updates. Stock only moves for stocked statuses (COMPLETED); a
+      //    Pending/Ordered sale must not reserve or deduct stock (it is applied on the status update).
+      if (resolvedWarehouseId && isStockedStatus(sale.status)) {
         for (const item of resolvedItems) {
-          const existingStock = await tx.stockBalance.findUnique({
-            where: {
-              productId_warehouseId: {
-                productId: item.productId,
-                warehouseId: resolvedWarehouseId,
-              },
-            },
+          // Atomic decrement (no read-modify-write). Rejects negative stock only if STRICT_STOCK=true.
+          await applyStockDelta(tx, {
+            productId: item.productId,
+            warehouseId: resolvedWarehouseId,
+            delta: -item.baseQuantity,
+            strict: strictStockEnabled(),
           });
-
-          if (!existingStock || Number(existingStock.quantity) < item.baseQuantity) {
-            if (!existingStock) {
-              await tx.stockBalance.create({
-                data: {
-                  productId: item.productId,
-                  warehouseId: resolvedWarehouseId,
-                  quantity: -item.baseQuantity,
-                },
-              });
-            } else {
-              await tx.stockBalance.update({
-                where: { id: existingStock.id },
-                data: { quantity: Number(existingStock.quantity) - item.baseQuantity },
-              });
-            }
-          } else {
-            await tx.stockBalance.update({
-              where: { id: existingStock.id },
-              data: { quantity: Number(existingStock.quantity) - item.baseQuantity },
-            });
-          }
 
           // Create StockTransaction
           await tx.stockTransaction.create({
@@ -360,6 +374,14 @@ export class SalesService {
 
       return sale;
     });
+    } catch (err: any) {
+      // Two identical requests raced: return the sale that won
+      if (clientRequestId && err?.code === "P2002") {
+        const winner = await this.prisma.sale.findFirst({ where: { clientRequestId, deletedAt: null } });
+        if (winner) return this.findOne(winner.id);
+      }
+      throw err;
+    }
 
     try {
       return await this.findOne(created.id);
@@ -689,11 +711,8 @@ export class SalesService {
         }
 
         // Status checks for stock adjustment
-        const oldStatus = String(existing.status || 'COMPLETED').toUpperCase();
-        const isOldStocked = oldStatus === 'COMPLETED' || oldStatus === 'RECEIVED';
-
-        const newStatus = String(saleData.status || existing.status || 'COMPLETED').toUpperCase();
-        const isNewStocked = newStatus === 'COMPLETED' || newStatus === 'RECEIVED';
+        const isOldStocked = isStockedStatus(existing.status);
+        const isNewStocked = isStockedStatus(saleData.status || existing.status);
 
         // 1. Reverse stock of old items (add back what previous sale deducted)
         if (isOldStocked && oldWarehouseId && existing.items) {
@@ -707,29 +726,11 @@ export class SalesService {
             }
             const oldBaseQty = Number(oldItem.quantity) * oldConv;
 
-            const existingStock = await tx.stockBalance.findUnique({
-              where: {
-                productId_warehouseId: {
-                  productId: oldItem.productId,
-                  warehouseId: oldWarehouseId,
-                },
-              },
+            await applyStockDelta(tx, {
+              productId: oldItem.productId,
+              warehouseId: oldWarehouseId,
+              delta: round4(oldBaseQty),
             });
-
-            if (existingStock) {
-              await tx.stockBalance.update({
-                where: { id: existingStock.id },
-                data: { quantity: Number(existingStock.quantity) + oldBaseQty },
-              });
-            } else {
-              await tx.stockBalance.create({
-                data: {
-                  productId: oldItem.productId,
-                  warehouseId: oldWarehouseId,
-                  quantity: oldBaseQty,
-                },
-              });
-            }
 
             await tx.stockTransaction.create({
               data: {
@@ -748,29 +749,12 @@ export class SalesService {
         // 2. Deduct stock for new items
         if (isNewStocked && resolvedWarehouseId) {
           for (const newItem of resolvedItems) {
-            const existingStock = await tx.stockBalance.findUnique({
-              where: {
-                productId_warehouseId: {
-                  productId: newItem.productId,
-                  warehouseId: resolvedWarehouseId,
-                },
-              },
+            await applyStockDelta(tx, {
+              productId: newItem.productId,
+              warehouseId: resolvedWarehouseId,
+              delta: -newItem.baseQuantity,
+              strict: strictStockEnabled(),
             });
-
-            if (existingStock) {
-              await tx.stockBalance.update({
-                where: { id: existingStock.id },
-                data: { quantity: Number(existingStock.quantity) - newItem.baseQuantity },
-              });
-            } else {
-              await tx.stockBalance.create({
-                data: {
-                  productId: newItem.productId,
-                  warehouseId: resolvedWarehouseId,
-                  quantity: -newItem.baseQuantity,
-                },
-              });
-            }
 
             await tx.stockTransaction.create({
               data: {
@@ -821,6 +805,35 @@ export class SalesService {
         });
       }
 
+      // 4b. Status-only change (no items supplied): move stock when the document enters/leaves a stocked status
+      if (!(items && Array.isArray(items)) && saleData.status !== undefined) {
+        const wasStocked = isStockedStatus(existing.status);
+        const willBeStocked = isStockedStatus(saleData.status);
+        if (wasStocked !== willBeStocked && oldWarehouseId && existing.items) {
+          for (const oldItem of existing.items) {
+            const factor = oldItem.productUnit?.conversionFactor ? Number(oldItem.productUnit.conversionFactor) : 1;
+            const baseQty = round4(Number(oldItem.quantity) * factor);
+            await applyStockDelta(tx, {
+              productId: oldItem.productId,
+              warehouseId: oldWarehouseId,
+              delta: willBeStocked ? -baseQty : baseQty,
+              strict: willBeStocked ? strictStockEnabled() : false,
+            });
+            await tx.stockTransaction.create({
+              data: {
+                productId: oldItem.productId,
+                warehouseId: oldWarehouseId,
+                transactionType: willBeStocked ? "SALE_STATUS_STOCK_OUT" : "SALE_STATUS_STOCK_IN",
+                referenceId: `SALE-${existing.id}`,
+                unitId: oldItem.productUnit?.unitId ?? null,
+                unitQuantity: willBeStocked ? -Number(oldItem.quantity) : Number(oldItem.quantity),
+                baseQuantity: willBeStocked ? -baseQty : baseQty,
+              },
+            });
+          }
+        }
+      }
+
       // 5. Update sale fields
       const updateData: any = {};
       if (saleData.subTotal !== undefined) updateData.subTotal = Number(saleData.subTotal);
@@ -866,61 +879,57 @@ export class SalesService {
         : (paymentAmount !== undefined ? Number(paymentAmount) : undefined);
 
       if (targetPaid !== undefined) {
-        const existingSalePayments = await tx.salePayment.findMany({
+        const allSalePayments = await tx.salePayment.findMany({
           where: { saleId: targetSaleId, deletedAt: null },
           include: { payment: true },
         });
 
-        if (targetPaid <= 0) {
-          // Sale is now Unpaid -> remove linked sale payments and payment rows
-          for (const sp of existingSalePayments) {
-            await tx.salePayment.delete({ where: { id: sp.id } });
-            if (sp.paymentId) {
-              await tx.payment.delete({ where: { id: sp.paymentId } }).catch(() => {});
-            }
+        // A payment whose reference is this invoice number is the receipt taken with the sale.
+        // Any other linked payment is an older customer advance that was applied to this sale:
+        // it must never be edited or deleted here (it belongs to the customer, not to the invoice).
+        const isOwn = (sp: any) => !sp.payment || sp.payment.referenceNumber === existing.invoiceNumber;
+        const ownSalePayments = allSalePayments.filter(isOwn);
+        const advanceLinked = allSalePayments.filter((sp: any) => !isOwn(sp));
+        const advanceApplied = advanceLinked.reduce((sum: number, sp: any) => sum + Number(sp.payment?.amount || 0), 0);
+        const freshTarget = Math.max(0, Number((targetPaid - advanceApplied).toFixed(2)));
+
+        const softDeleteOwn = async (sp: any) => {
+          await tx.salePayment.delete({ where: { id: sp.id } });
+          if (sp.paymentId) {
+            await tx.payment.update({ where: { id: sp.paymentId }, data: { deletedAt: new Date() } }).catch(() => {});
           }
-        } else {
-          // Sale is Paid or Partial -> ensure payment amount matches targetPaid
-          if (existingSalePayments.length > 0) {
-            const primarySp = existingSalePayments[0];
-            if (primarySp.paymentId) {
-              await tx.payment.update({
-                where: { id: primarySp.paymentId },
-                data: {
-                  amount: targetPaid,
-                  paymentMethod: paymentMethod || "CASH",
-                  customerId: saleData.customerId !== undefined ? updateData.customerId : existing.customerId,
-                  updatedAt: new Date(),
-                },
-              });
-            }
-            // Remove any redundant extra sale payments
-            for (let i = 1; i < existingSalePayments.length; i++) {
-              const extraSp = existingSalePayments[i];
-              await tx.salePayment.delete({ where: { id: extraSp.id } });
-              if (extraSp.paymentId) {
-                await tx.payment.delete({ where: { id: extraSp.paymentId } }).catch(() => {});
-              }
-            }
-          } else {
-            // No payment existed yet, create one
-            const newPayment = await tx.payment.create({
+        };
+
+        if (freshTarget <= 0) {
+          for (const sp of ownSalePayments) await softDeleteOwn(sp);
+        } else if (ownSalePayments.length > 0) {
+          const primarySp = ownSalePayments[0];
+          if (primarySp.paymentId) {
+            await tx.payment.update({
+              where: { id: primarySp.paymentId },
               data: {
-                paymentDate: new Date(),
-                amount: targetPaid,
-                paymentMethod: paymentMethod || "CASH",
-                referenceNumber: existing.invoiceNumber,
-                type: "receive",
+                amount: freshTarget,
+                paymentMethod: paymentMethod || primarySp.payment?.paymentMethod || "CASH",
                 customerId: saleData.customerId !== undefined ? updateData.customerId : existing.customerId,
-              },
-            });
-            await tx.salePayment.create({
-              data: {
-                saleId: targetSaleId,
-                paymentId: newPayment.id,
+                updatedAt: new Date(),
               },
             });
           }
+          for (let i = 1; i < ownSalePayments.length; i++) await softDeleteOwn(ownSalePayments[i]);
+        } else {
+          const newPayment = await tx.payment.create({
+            data: {
+              paymentDate: new Date(),
+              amount: freshTarget,
+              paymentMethod: paymentMethod || "CASH",
+              referenceNumber: existing.invoiceNumber,
+              type: "receive",
+              customerId: saleData.customerId !== undefined ? updateData.customerId : existing.customerId,
+            },
+          });
+          await tx.salePayment.create({
+            data: { saleId: targetSaleId, paymentId: newPayment.id },
+          });
         }
       }
 
@@ -963,7 +972,8 @@ export class SalesService {
     }
 
     return this.prisma.$transaction(async (tx) => {
-      // 1. Restore Stock (fallback to default warehouse if not specified on sale)
+      // 1. Restore stock only if this sale actually deducted it (stocked status), and only for the
+      //    quantity that has not already been put back by sale returns.
       let targetWarehouseId = existing.warehouseId;
       if (!targetWarehouseId) {
         const defaultWh = await tx.warehouse.findFirst({ where: { deletedAt: null } }) || (await tx.warehouse.findFirst());
@@ -971,47 +981,51 @@ export class SalesService {
       }
 
       const existingItems: any[] = (existing as any).items || [];
-      if (targetWarehouseId && existingItems.length > 0) {
+      if (isStockedStatus(existing.status) && targetWarehouseId && existingItems.length > 0) {
+        // base quantity already restocked through active sale returns, per product
+        const returnedByProduct = new Map<string, number>();
+        if (tx.saleReturnItem?.findMany) {
+          const returnedItems = await tx.saleReturnItem.findMany({
+            where: { saleReturn: { saleId: existing.id, deletedAt: null }, deletedAt: null },
+          });
+          const puIds = Array.from(new Set(returnedItems.filter((r: any) => r.productUnitId).map((r: any) => r.productUnitId)));
+          const pus = puIds.length && tx.productUnit?.findMany ? await tx.productUnit.findMany({ where: { id: { in: puIds as bigint[] } } }) : [];
+          const factorById = new Map((pus as any[]).map((pu) => [pu.id.toString(), Number(pu.conversionFactor || 1)]));
+          for (const r of returnedItems as any[]) {
+            const f = r.productUnitId ? factorById.get(r.productUnitId.toString()) ?? 1 : 1;
+            const k = r.productId.toString();
+            returnedByProduct.set(k, (returnedByProduct.get(k) || 0) + Number(r.quantity) * f);
+          }
+        }
+
         for (const item of existingItems) {
           const convFactor = item.productUnit?.conversionFactor ? Number(item.productUnit.conversionFactor) : 1;
-          const baseQty = Number(item.quantity) * convFactor;
+          const soldBase = Number(item.quantity) * convFactor;
+          const k = item.productId.toString();
+          const alreadyBack = Math.min(soldBase, returnedByProduct.get(k) || 0);
+          returnedByProduct.set(k, (returnedByProduct.get(k) || 0) - alreadyBack);
+          const baseQty = round4(soldBase - alreadyBack);
 
-          const existingStock = await tx.stockBalance.findUnique({
-            where: {
-              productId_warehouseId: {
-                productId: item.productId,
-                warehouseId: targetWarehouseId,
-              },
-            },
-          });
-
-          if (existingStock) {
-            await tx.stockBalance.update({
-              where: { id: existingStock.id },
-              data: { quantity: Number(existingStock.quantity) + baseQty },
+          if (baseQty > 0) {
+            await applyStockDelta(tx, {
+              productId: item.productId,
+              warehouseId: targetWarehouseId,
+              delta: baseQty,
             });
-          } else {
-            await tx.stockBalance.create({
+
+            // Create reversing StockTransaction
+            await tx.stockTransaction.create({
               data: {
                 productId: item.productId,
                 warehouseId: targetWarehouseId,
-                quantity: baseQty,
+                transactionType: "SALE_CANCELLED",
+                referenceId: `SALE-${existing.id}`,
+                unitId: item.productUnit?.unitId ?? null,
+                unitQuantity: Number(item.quantity),
+                baseQuantity: baseQty,
               },
             });
           }
-
-          // Create reversing StockTransaction
-          await tx.stockTransaction.create({
-            data: {
-              productId: item.productId,
-              warehouseId: targetWarehouseId,
-              transactionType: "SALE_CANCELLED",
-              referenceId: `SALE-${existing.id}`,
-              unitId: item.productUnit?.unitId ?? null,
-              unitQuantity: Number(item.quantity),
-              baseQuantity: baseQty,
-            },
-          });
         }
       }
 
@@ -1023,24 +1037,36 @@ export class SalesService {
         });
       }
 
-      // 3. Mark sale payments and payments soft-deleted
-      let paymentIds: bigint[] = [];
+      // 3. Payments: soft-delete the receipt(s) taken with this sale, but RELEASE (un-link) any older
+      //    customer advance that had been applied to it so the customer keeps that credit.
       if (tx.salePayment?.findMany) {
-        const salePayments = await tx.salePayment.findMany({
+        const salePayments: any[] = await tx.salePayment.findMany({
           where: { saleId: existing.id },
-          select: { paymentId: true },
+          include: { payment: true },
         });
-        paymentIds = salePayments.map((sp) => sp.paymentId);
-      }
-      if (paymentIds.length > 0 && tx.payment?.updateMany) {
-        await tx.payment.updateMany({
-          where: { id: { in: paymentIds } },
-          data: { deletedAt: new Date() },
-        });
+        const isOwn = (sp: any) => !sp.payment || sp.payment.referenceNumber === existing.invoiceNumber;
+        const ownIds = salePayments.filter(isOwn).map((sp) => sp.paymentId);
+        const advanceLinkIds = salePayments.filter((sp) => !isOwn(sp)).map((sp) => sp.id);
+
+        if (ownIds.length > 0 && tx.payment?.updateMany) {
+          await tx.payment.updateMany({
+            where: { id: { in: ownIds } },
+            data: { deletedAt: new Date() },
+          });
+        }
+        if (advanceLinkIds.length > 0 && tx.salePayment?.deleteMany) {
+          await tx.salePayment.deleteMany({ where: { id: { in: advanceLinkIds } } });
+        }
       }
       if (existing.invoiceNumber && tx.payment?.updateMany) {
+        // balance-adjustment rows created for this invoice (not linked through SalePayment)
         await tx.payment.updateMany({
-          where: { referenceNumber: existing.invoiceNumber },
+          where: {
+            referenceNumber: existing.invoiceNumber,
+            customerId: existing.customerId ?? null,
+            paymentMethod: "adjustment",
+            deletedAt: null,
+          },
           data: { deletedAt: new Date() },
         });
       }

@@ -1,4 +1,4 @@
-import { IsString, IsInt, IsOptional, IsDateString, IsNumber, IsArray, ValidateNested } from 'class-validator';
+import { IsString, IsInt, IsOptional, IsDateString, IsNumber, IsArray, ValidateNested, Min, ArrayMinSize } from 'class-validator';
 import { Type } from 'class-transformer';
 import { IsNumericId } from '../../../common/validators/is-numeric-id.validator';
 
@@ -11,6 +11,7 @@ export class SaleItemDto {
   productUnitId?: string | number;
 
   @IsNumber()
+  @Min(0.0001)
   quantity: number;
 
   @IsNumber()
@@ -60,6 +61,10 @@ export class CreateSaleDto {
   @IsString()
   invoiceNumber: string;
 
+  @IsOptional()
+  @IsString()
+  clientRequestId?: string;
+
   @IsDateString()
   saleDate: string;
 
@@ -80,6 +85,7 @@ export class CreateSaleDto {
   grandTotal: number;
 
   @IsArray()
+  @ArrayMinSize(1)
   @ValidateNested({ each: true })
   @Type(() => SaleItemDto)
   items: SaleItemDto[];

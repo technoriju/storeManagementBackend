@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { Injectable, NotFoundException, BadRequestException, Logger } from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreatePaymentDto } from "./dto/create-payment.dto";
 import { UpdatePaymentDto } from "./dto/update-payment.dto";
@@ -7,7 +7,53 @@ import { recalculateSupplierBalance } from "../suppliers/suppliers.service";
 
 @Injectable()
 export class PaymentsService {
+  private readonly logger = new Logger(PaymentsService.name);
+
   constructor(private readonly prisma: PrismaService) {}
+
+  /**
+   * Keep the invoice (sale/purchase) in step with a payment that was edited or deleted.
+   * The payment contributed `oldAmount`; it now contributes `newAmount` (0 when deleted).
+   * Only applied when the payment is linked to exactly one document - a payment spread over several
+   * documents has no stored per-document amount, so it is left untouched (and logged) rather than guessed.
+   */
+  private async adjustLinkedDocuments(tx: any, paymentId: bigint, oldAmount: number, newAmount: number) {
+    const delta = Number((newAmount - oldAmount).toFixed(2));
+    if (!delta) return;
+
+    const saleLinks = await tx.salePayment.findMany({ where: { paymentId, deletedAt: null } });
+    const purchaseLinks = await tx.purchasePayment.findMany({ where: { paymentId, deletedAt: null } });
+    if (saleLinks.length + purchaseLinks.length > 1) {
+      this.logger.warn(`Payment ${paymentId} is linked to several documents; invoice paid/due not auto-adjusted`);
+      return;
+    }
+
+    const statusFor = (paid: number, due: number, effectiveTotal: number) =>
+      due === 0 && (paid > 0 || effectiveTotal === 0) ? "Paid" : paid > 0 ? "Partial" : "Unpaid";
+
+    if (saleLinks.length === 1) {
+      const sale = await tx.sale.findUnique({ where: { id: saleLinks[0].saleId } });
+      if (sale) {
+        const returns = await tx.saleReturn.findMany({ where: { saleId: sale.id, deletedAt: null }, select: { totalAmount: true } });
+        const returned = returns.reduce((a: number, r: any) => a + Number(r.totalAmount || 0), 0);
+        const paid = Math.max(0, Number((Number(sale.paid || 0) + delta).toFixed(2)));
+        const effective = Math.max(0, Number(sale.grandTotal || 0) - returned);
+        const due = Math.max(0, Number((effective - paid).toFixed(2)));
+        await tx.sale.update({ where: { id: sale.id }, data: { paid, due, paymentStatus: statusFor(paid, due, effective) } });
+      }
+    }
+    if (purchaseLinks.length === 1) {
+      const purchase = await tx.purchase.findUnique({ where: { id: purchaseLinks[0].purchaseId } });
+      if (purchase) {
+        const returns = await tx.purchaseReturn.findMany({ where: { purchaseId: purchase.id, deletedAt: null }, select: { totalAmount: true } });
+        const returned = returns.reduce((a: number, r: any) => a + Number(r.totalAmount || 0), 0);
+        const paid = Math.max(0, Number((Number(purchase.paid || 0) + delta).toFixed(2)));
+        const effective = Math.max(0, Number(purchase.grandTotal || 0) - returned);
+        const due = Math.max(0, Number((effective - paid).toFixed(2)));
+        await tx.purchase.update({ where: { id: purchase.id }, data: { paid, due, paymentStatus: statusFor(paid, due, effective) } });
+      }
+    }
+  }
 
   private mapPayment(payment: any) {
     if (!payment) return payment;
@@ -264,9 +310,17 @@ export class PaymentsService {
   }
 
   async sync(payloads: any[]) {
+    if (!Array.isArray(payloads)) {
+      throw new BadRequestException("Payload must be an array of payments");
+    }
     const results = [];
     for (const payload of payloads) {
-      const { id, backendId, ...data } = payload;
+      const { id, backendId, ...data } = payload || {};
+      // Same rules as POST /payments: this endpoint used to bypass DTO validation completely
+      if (!(Number(data.amount) > 0)) {
+        this.logger.warn(`sync: skipped payment ${id ?? "(no id)"} with invalid amount ${data.amount}`);
+        continue;
+      }
       const targetId = backendId || (id && Number(id) > 0 ? Number(id) : null);
       if (targetId) {
         try {
@@ -277,14 +331,20 @@ export class PaymentsService {
             try {
               const created = await this.create(data);
               results.push({ ...created, _clientTempId: id });
-            } catch (createError) {}
+            } catch (createError: any) {
+              this.logger.error(`sync: create failed for payment ${id}: ${createError?.message}`);
+            }
+          } else {
+            this.logger.error(`sync: update failed for payment ${targetId}: ${(error as any)?.message}`);
           }
         }
       } else {
         try {
           const created = await this.create(data);
           results.push({ ...created, _clientTempId: id });
-        } catch (error) {}
+        } catch (error: any) {
+          this.logger.error(`sync: create failed for payment ${id}: ${error?.message}`);
+        }
       }
     }
     return results;
@@ -319,7 +379,7 @@ export class PaymentsService {
   }
 
   async update(id: bigint | number, updatePaymentDto: UpdatePaymentDto) {
-    await this.findOne(id);
+    const before = await this.findOne(id);
 
     const data: any = { ...updatePaymentDto };
     if (data.method && !data.paymentMethod) {
@@ -340,6 +400,9 @@ export class PaymentsService {
     }
     if (data.amount !== undefined) {
       data.amount = Number(data.amount);
+      if (!(data.amount > 0)) {
+        throw new BadRequestException("Payment amount must be greater than zero");
+      }
     }
     if (data.customerId !== undefined) {
       data.customerId = data.customerId && Number(data.customerId) > 0 ? Number(data.customerId) : null;
@@ -348,40 +411,53 @@ export class PaymentsService {
       data.supplierId = data.supplierId && Number(data.supplierId) > 0 ? Number(data.supplierId) : null;
     }
 
-    const updated = await this.prisma.payment.update({
-      where: { id: BigInt(id) },
-      data: {
-        ...data,
-        version: { increment: 1 },
-      },
-      include: {
-        customer: true,
-        supplier: true,
-      },
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.payment.update({
+        where: { id: BigInt(id) },
+        data: {
+          ...data,
+          version: { increment: 1 },
+        },
+        include: {
+          customer: true,
+          supplier: true,
+        },
+      });
+
+      if (data.amount !== undefined) {
+        await this.adjustLinkedDocuments(tx, BigInt(id), Number(before.amount || 0), Number(data.amount));
+      }
+
+      // Recalculate the new party AND the previous one when the payment was re-assigned
+      const customerIds = new Set<number>();
+      const supplierIds = new Set<number>();
+      if (updated.customerId) customerIds.add(updated.customerId);
+      if (before.customerId) customerIds.add(before.customerId);
+      if (updated.supplierId) supplierIds.add(updated.supplierId);
+      if (before.supplierId) supplierIds.add(before.supplierId);
+      for (const cid of customerIds) await recalculateCustomerBalance(tx, cid);
+      for (const sid of supplierIds) await recalculateSupplierBalance(tx, sid);
+
+      return this.mapPayment(updated);
     });
-
-    if (updated.customerId) {
-      await recalculateCustomerBalance(this.prisma, updated.customerId);
-    }
-    if (updated.supplierId) {
-      await recalculateSupplierBalance(this.prisma, updated.supplierId);
-    }
-
-    return this.mapPayment(updated);
   }
 
   async remove(id: bigint | number) {
     const payment = await this.findOne(id);
-    const result = await this.prisma.payment.update({
-      where: { id: BigInt(id) },
-      data: { deletedAt: new Date() },
+    return this.prisma.$transaction(async (tx) => {
+      const result = await tx.payment.update({
+        where: { id: BigInt(id) },
+        data: { deletedAt: new Date() },
+      });
+      // The invoice this receipt was paying is no longer paid by it
+      await this.adjustLinkedDocuments(tx, BigInt(id), Number(payment.amount || 0), 0);
+      if (payment.customerId) {
+        await recalculateCustomerBalance(tx, payment.customerId);
+      }
+      if (payment.supplierId) {
+        await recalculateSupplierBalance(tx, payment.supplierId);
+      }
+      return result;
     });
-    if (payment.customerId) {
-      await recalculateCustomerBalance(this.prisma, payment.customerId);
-    }
-    if (payment.supplierId) {
-      await recalculateSupplierBalance(this.prisma, payment.supplierId);
-    }
-    return result;
   }
 }

@@ -37,6 +37,7 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
     stockBalance: {
       findUnique: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       create: jest.fn(),
     },
     stockTransaction: {
@@ -105,10 +106,10 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
         },
       });
 
-      // Verifies stock balance is restored: 15 + 5 = 20
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 20 },
+      // Verifies stock balance is restored atomically (+5) instead of read-modify-write
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: 5 } },
       });
 
       // Verifies stock transaction recorded
@@ -191,16 +192,16 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
 
       await service.update(saleId, updateDto);
 
-      // Verify reverse old stock: +5
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 25 },
+      // Verify reverse old stock: +5 (atomic increment)
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: 5 } },
       });
 
-      // Verify deduct new stock: 25 - 8 = 17
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 17 },
+      // Verify deduct new stock: -8 (atomic decrement)
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: -8 } },
       });
 
       // Verify stock transaction recorded

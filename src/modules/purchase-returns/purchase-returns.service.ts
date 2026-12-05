@@ -1,7 +1,13 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { Injectable, NotFoundException, BadRequestException } from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreatePurchaseReturnDto } from "./dto/create-purchase-return.dto";
 import { recalculateSupplierBalance } from "../suppliers/suppliers.service";
+import {
+  applyStockDelta,
+  isCancelledStatus,
+  round4,
+  strictStockEnabled,
+} from "../inventory/stock-ledger.helper";
 
 @Injectable()
 export class PurchaseReturnsService {
@@ -11,16 +17,58 @@ export class PurchaseReturnsService {
     const { items, purchaseId, ...returnData } = createDto;
     const purchaseIdBigInt = BigInt(purchaseId);
 
-    const purchase = await this.prisma.purchase.findUnique({
-      where: { id: purchaseIdBigInt },
+    const purchase = await this.prisma.purchase.findFirst({
+      where: { id: purchaseIdBigInt, deletedAt: null },
     });
     if (!purchase) {
       throw new NotFoundException(`Purchase with id ${purchaseId} not found`);
+    }
+    if (isCancelledStatus(purchase.status)) {
+      throw new BadRequestException("Cannot create a return for a cancelled purchase");
+    }
+    if (!items || items.length === 0) {
+      throw new BadRequestException("A return must contain at least one item");
+    }
+    for (const it of items) {
+      if (!(Number(it.quantity) > 0)) {
+        throw new BadRequestException("Return quantity must be greater than zero");
+      }
     }
 
     const returnNumber = returnData.returnNumber || `PRT-${Date.now().toString().slice(-6)}`;
 
     return this.prisma.$transaction(async (tx) => {
+      // Original purchase lines and earlier returns (used for unit resolution and over-return checks)
+      const originalItems: any[] = tx.purchaseItem?.findMany
+        ? await tx.purchaseItem.findMany({
+            where: { purchaseId: purchaseIdBigInt, deletedAt: null },
+            include: { productUnit: true },
+          })
+        : [];
+      const boughtBase = new Map<string, number>();
+      for (const oi of originalItems) {
+        const f = oi.productUnit?.conversionFactor ? Number(oi.productUnit.conversionFactor) : 1;
+        const k = oi.productId.toString();
+        boughtBase.set(k, (boughtBase.get(k) || 0) + Number(oi.quantity) * f);
+      }
+      const returnedBase = new Map<string, number>();
+      if (tx.purchaseReturnItem?.findMany) {
+        const prevItems: any[] = await tx.purchaseReturnItem.findMany({
+          where: { purchaseReturn: { purchaseId: purchaseIdBigInt, deletedAt: null }, deletedAt: null },
+        });
+        const prevPuIds = Array.from(new Set(prevItems.filter((r) => r.productUnitId).map((r) => r.productUnitId)));
+        const prevPus: any[] = prevPuIds.length && tx.productUnit?.findMany
+          ? await tx.productUnit.findMany({ where: { id: { in: prevPuIds as bigint[] } } })
+          : [];
+        const fById = new Map(prevPus.map((pu) => [pu.id.toString(), Number(pu.conversionFactor || 1)]));
+        for (const r of prevItems) {
+          const f = r.productUnitId ? fById.get(r.productUnitId.toString()) ?? 1 : 1;
+          const k = r.productId.toString();
+          returnedBase.set(k, (returnedBase.get(k) || 0) + Number(r.quantity) * f);
+        }
+      }
+      const requestedBase = new Map<string, number>();
+
       // 1. Resolve product units and quantities
       const resolvedItems: any[] = [];
       for (const item of items) {
@@ -35,6 +83,11 @@ export class PurchaseReturnsService {
         let pu = puId ? await tx.productUnit.findUnique({ where: { id: puId } }) : null;
 
         if (!pu) {
+          // Prefer the unit the goods were originally bought in, so the factor matches the purchase
+          const original = originalItems.find((oi) => oi.productId === prodId);
+          if (original?.productUnit) pu = original.productUnit;
+        }
+        if (!pu) {
           if (product.defaultPurchaseUnitId) {
             pu = await tx.productUnit.findUnique({ where: { id: product.defaultPurchaseUnitId } });
           } else if (product.productUnits && product.productUnits.length > 0) {
@@ -43,7 +96,9 @@ export class PurchaseReturnsService {
         }
 
         const conversionFactor = pu ? Number(pu.conversionFactor || 1) : 1;
-        const baseQuantity = Number(item.quantity) * conversionFactor;
+        const baseQuantity = round4(Number(item.quantity) * conversionFactor);
+        const rk = prodId.toString();
+        requestedBase.set(rk, (requestedBase.get(rk) || 0) + baseQuantity);
 
         resolvedItems.push({
           ...item,
@@ -52,6 +107,21 @@ export class PurchaseReturnsService {
           unitId: pu?.unitId ?? (product.baseUnitId || 1),
           baseQuantity,
         });
+      }
+
+      // Never return more than was bought minus what has already been returned
+      if (originalItems.length > 0) {
+        for (const [k, req] of requestedBase) {
+          if (!boughtBase.has(k)) {
+            throw new BadRequestException(`Product ${k} was not bought on this purchase`);
+          }
+          const available = (boughtBase.get(k) || 0) - (returnedBase.get(k) || 0);
+          if (req > available + 0.0001) {
+            throw new BadRequestException(
+              `Return quantity for product ${k} exceeds the returnable quantity (${round4(Math.max(0, available))})`,
+            );
+          }
+        }
       }
 
       // 2. Create PurchaseReturn
@@ -86,29 +156,12 @@ export class PurchaseReturnsService {
 
       if (resolvedWarehouseId) {
         for (const item of resolvedItems) {
-          const existingStock = await tx.stockBalance.findUnique({
-            where: {
-              productId_warehouseId: {
-                productId: item.productId,
-                warehouseId: resolvedWarehouseId,
-              },
-            },
+          await applyStockDelta(tx, {
+            productId: item.productId,
+            warehouseId: resolvedWarehouseId,
+            delta: -item.baseQuantity,
+            strict: strictStockEnabled(),
           });
-
-          if (existingStock) {
-            await tx.stockBalance.update({
-              where: { id: existingStock.id },
-              data: { quantity: Number(existingStock.quantity) - item.baseQuantity },
-            });
-          } else {
-            await tx.stockBalance.create({
-              data: {
-                productId: item.productId,
-                warehouseId: resolvedWarehouseId,
-                quantity: -item.baseQuantity,
-              },
-            });
-          }
 
           await tx.stockTransaction.create({
             data: {
@@ -238,29 +291,11 @@ export class PurchaseReturnsService {
           }
           const baseQty = Number(retItem.quantity) * convFactor;
 
-          const existingStock = await tx.stockBalance.findUnique({
-            where: {
-              productId_warehouseId: {
-                productId: retItem.productId,
-                warehouseId: targetWarehouseId,
-              },
-            },
+          await applyStockDelta(tx, {
+            productId: retItem.productId,
+            warehouseId: targetWarehouseId,
+            delta: round4(baseQty),
           });
-
-          if (existingStock) {
-            await tx.stockBalance.update({
-              where: { id: existingStock.id },
-              data: { quantity: Number(existingStock.quantity) + baseQty },
-            });
-          } else {
-            await tx.stockBalance.create({
-              data: {
-                productId: retItem.productId,
-                warehouseId: targetWarehouseId,
-                quantity: baseQty,
-              },
-            });
-          }
 
           await tx.stockTransaction.create({
             data: {
