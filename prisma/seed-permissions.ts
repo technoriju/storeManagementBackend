@@ -25,6 +25,7 @@ export const PERMISSIONS_CATALOG = [
   { action: 'sales:return', description: 'Process customer sales returns and credit notes', module: 'Sales' },
   { action: 'quotations:view', description: 'View and manage price quotations/estimates', module: 'Sales' },
   { action: 'discounts:apply', description: 'Apply custom discounts to sales orders', module: 'Sales' },
+  { action: 'sales:oversell', description: 'Complete a sale when stock on the device is lower than the quantity sold', module: 'Sales' },
 
   // Purchases
   { action: 'purchases:view', description: 'View purchase orders and vendor bills', module: 'Purchases' },
@@ -111,6 +112,7 @@ export const DEFAULT_ROLES = [
       'sales:return',
       'quotations:view',
       'discounts:apply',
+      'sales:oversell',
       'purchases:view',
       'purchases:create',
       'purchases:edit',
