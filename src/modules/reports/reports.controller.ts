@@ -25,10 +25,12 @@ import { ReportsService } from "./reports.service";
 import { ExcelService } from "./excel.service";
 import { ReportFiltersDto } from "./dto/report-filters.dto";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../auth/guards/permissions.guard";
+import { Permissions } from "../auth/decorators/permissions.decorator";
 
 @ApiTags("reports")
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("reports")
 export class ReportsController {
   constructor(
@@ -60,6 +62,7 @@ export class ReportsController {
     res.end(buffer);
   }
 
+  @Permissions("products:create")
   @Post(["products/import", "import/products"])
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: "Import products catalogue from Excel file" })

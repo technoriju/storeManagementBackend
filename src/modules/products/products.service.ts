@@ -416,7 +416,7 @@ export class ProductsService {
           warehouse = await this.prisma.warehouse.findFirst();
         }
         if (!warehouse) {
-          let branch =
+          const branch =
             (await this.prisma.branch.findFirst({
               where: { deletedAt: null },
             })) || (await this.prisma.branch.findFirst());
@@ -780,7 +780,9 @@ export class ProductsService {
                 });
                 taxRateCache.set(rounded, newTaxRate.id);
                 taxRateId = newTaxRate.id;
-              } catch (_) {}
+              } catch (taxErr) {
+                console.warn(`Could not create tax rate ${rounded}%:`, taxErr);
+              }
             }
           }
         }
@@ -885,42 +887,38 @@ export class ProductsService {
           );
         }
 
-        // Opening stock handling
-        if (openingStock > 0 && defaultWarehouse) {
+        // Opening stock only for newly created products. Re-importing an existing
+        // product must not overwrite its balance: stock changes only through
+        // documents and adjustments (re-audit; same rule as STK-06).
+        if (!existing && openingStock > 0 && defaultWarehouse) {
           try {
-            const existingBalance = await this.prisma.stockBalance.findFirst({
-              where: {
-                productId: savedProduct.id,
-                warehouseId: defaultWarehouse.id,
-                deletedAt: null,
-              },
-            });
-            if (existingBalance) {
-              await this.prisma.stockBalance.update({
-                where: { id: existingBalance.id },
-                data: { quantity: openingStock },
-              });
-            } else {
-              await this.prisma.stockBalance.create({
-                data: {
+            await this.prisma.$transaction([
+              this.prisma.stockBalance.upsert({
+                where: {
+                  productId_warehouseId: {
+                    productId: savedProduct.id,
+                    warehouseId: defaultWarehouse.id,
+                  },
+                },
+                update: { quantity: { increment: openingStock } },
+                create: {
                   productId: savedProduct.id,
                   warehouseId: defaultWarehouse.id,
                   quantity: openingStock,
                 },
-              });
-            }
-
-            await this.prisma.stockTransaction.create({
-              data: {
-                productId: savedProduct.id,
-                warehouseId: defaultWarehouse.id,
-                transactionType: "OPENING_STOCK",
-                referenceId: `OPENING-${savedProduct.id}-${Date.now()}`,
-                unitId: savedProduct.baseUnitId || undefined,
-                unitQuantity: openingStock,
-                baseQuantity: openingStock,
-              },
-            });
+              }),
+              this.prisma.stockTransaction.create({
+                data: {
+                  productId: savedProduct.id,
+                  warehouseId: defaultWarehouse.id,
+                  transactionType: "OPENING_STOCK",
+                  referenceId: `OPENING-${savedProduct.id}-${Date.now()}`,
+                  unitId: savedProduct.baseUnitId || undefined,
+                  unitQuantity: openingStock,
+                  baseQuantity: openingStock,
+                },
+              }),
+            ]);
           } catch (stkErr) {
             console.warn(`Stock balance warning for row ${rowIdx}:`, stkErr);
           }

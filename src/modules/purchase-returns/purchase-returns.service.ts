@@ -13,8 +13,10 @@ import {
   isStockedStatus,
   lineBaseQuantity,
   resolveWarehouseId,
+  reverseAverageCost,
   round4,
   strictStockEnabled,
+  updateAverageCost,
 } from "../inventory/stock-ledger.helper";
 import {
   generateReturnNumber,
@@ -22,6 +24,28 @@ import {
 } from "../inventory/returns.helper";
 import { derivePaymentState } from "../../common/money/document-totals";
 import { normalizePaymentMethod } from "../payments/payment-types";
+
+/**
+ * Net cost per stock unit of each product on the original purchase:
+ * sum(total - tax) / sum(base qty). The same value receiveLine added to the
+ * weighted average, so a return takes out exactly what the purchase put in (audit RA-07).
+ */
+function purchaseCostPerBase(lines: any[]): Map<string, number> {
+  const qty = new Map<string, number>();
+  const cost = new Map<string, number>();
+  for (const l of lines || []) {
+    const k = l.productId.toString();
+    qty.set(k, (qty.get(k) || 0) + lineBaseQuantity(l));
+    cost.set(
+      k,
+      (cost.get(k) || 0) +
+        Math.max(0, Number(l.total || 0) - Number(l.taxAmount || 0)),
+    );
+  }
+  const out = new Map<string, number>();
+  for (const [k, q] of qty) if (q > 0) out.set(k, (cost.get(k) || 0) / q);
+  return out;
+}
 
 @Injectable()
 export class PurchaseReturnsService {
@@ -156,7 +180,17 @@ export class PurchaseReturnsService {
             purchase.warehouseId,
           );
           if (resolvedWarehouseId) {
+            const costPerBase = purchaseCostPerBase(originalItems);
             for (const item of resolvedItems) {
+              const unitCost = costPerBase.get(item.productId.toString());
+              if (unitCost !== undefined) {
+                await reverseAverageCost(
+                  tx,
+                  item.productId,
+                  item.baseQuantity,
+                  unitCost,
+                );
+              }
               await applyStockDelta(tx, {
                 productId: item.productId,
                 warehouseId: resolvedWarehouseId,
@@ -174,12 +208,10 @@ export class PurchaseReturnsService {
                   baseQuantity: -item.baseQuantity,
                 },
               });
-              try {
-                await tx.product.update({
-                  where: { id: item.productId },
-                  data: { version: { increment: 1 }, updatedAt: new Date() },
-                });
-              } catch (_) {}
+              await tx.product.update({
+                where: { id: item.productId },
+                data: { version: { increment: 1 }, updatedAt: new Date() },
+              });
             }
           }
 
@@ -269,8 +301,25 @@ export class PurchaseReturnsService {
       );
       if (targetWarehouseId && item.items && item.items.length > 0) {
         const retItems = await attachProductUnits(tx, item.items as any[]);
+        const purchaseLines =
+          item.purchaseId && tx.purchaseItem?.findMany
+            ? await tx.purchaseItem.findMany({
+                where: { purchaseId: item.purchaseId, deletedAt: null },
+                include: { productUnit: true },
+              })
+            : [];
+        const costPerBase = purchaseCostPerBase(purchaseLines);
         for (const retItem of retItems as any[]) {
           const baseQty = round4(lineBaseQuantity(retItem));
+          const unitCost = costPerBase.get(retItem.productId.toString());
+          if (unitCost !== undefined) {
+            await updateAverageCost(
+              tx,
+              retItem.productId,
+              baseQty,
+              baseQty * unitCost,
+            );
+          }
           await applyStockDelta(tx, {
             productId: retItem.productId,
             warehouseId: targetWarehouseId,
@@ -290,12 +339,10 @@ export class PurchaseReturnsService {
               baseQuantity: baseQty,
             },
           });
-          try {
-            await tx.product.update({
-              where: { id: retItem.productId },
-              data: { version: { increment: 1 }, updatedAt: new Date() },
-            });
-          } catch (_) {}
+          await tx.product.update({
+            where: { id: retItem.productId },
+            data: { version: { increment: 1 }, updatedAt: new Date() },
+          });
         }
       }
 

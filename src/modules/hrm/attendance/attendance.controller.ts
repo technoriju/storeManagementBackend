@@ -18,15 +18,18 @@ import {
 import { AttendanceService } from "./attendance.service";
 import { LogAttendanceDto } from "./dto/log-attendance.dto";
 import { JwtAuthGuard } from "../../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../../auth/guards/permissions.guard";
+import { Permissions } from "../../auth/decorators/permissions.decorator";
 
 @ApiTags("HRM - Attendance")
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("attendance")
 export class AttendanceController {
   constructor(private readonly service: AttendanceService) {}
 
   @ApiOperation({ summary: "Log or update daily attendance" })
+  @Permissions("attendance:manage")
   @Post()
   log(@Body() dto: LogAttendanceDto) {
     return this.service.logAttendance(dto);
@@ -50,6 +53,7 @@ export class AttendanceController {
   }
 
   @ApiOperation({ summary: "Delete attendance entry" })
+  @Permissions("attendance:manage")
   @Delete(":id")
   remove(@Param("id", ParseIntPipe) id: number) {
     return this.service.remove(id);

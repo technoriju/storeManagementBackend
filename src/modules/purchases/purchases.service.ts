@@ -18,6 +18,7 @@ import {
   normalizeStatus,
   requireWarehouseId,
   resolveLineUnit,
+  reverseAverageCost,
   round4,
   strictStockEnabled,
   updateAverageCost,
@@ -422,12 +423,10 @@ export class PurchasesService {
         baseQuantity: baseQty,
       },
     });
-    try {
-      await tx.product.update({
-        where: { id: item.productId },
-        data: { version: { increment: 1 }, updatedAt: new Date() },
-      });
-    } catch (_) {}
+    await tx.product.update({
+      where: { id: item.productId },
+      data: { version: { increment: 1 }, updatedAt: new Date() },
+    });
   }
 
   /** Stock-out of a previously received line (reversal / cancel). */
@@ -440,6 +439,21 @@ export class PurchasesService {
     type: string,
   ) {
     if (!(baseQty > 0)) return;
+    // Take this line's cost back out of the weighted average (audit PUR-02);
+    // same net cost per unit that receiveLine added.
+    const fullBaseQty = lineBaseQuantity(item);
+    if (fullBaseQty > 0) {
+      const netCost = Math.max(
+        0,
+        Number(item.total || 0) - Number(item.taxAmount || 0),
+      );
+      await reverseAverageCost(
+        tx,
+        item.productId,
+        round4(baseQty),
+        netCost / fullBaseQty,
+      );
+    }
     await applyStockDelta(tx, {
       productId: item.productId,
       warehouseId,
@@ -457,12 +471,10 @@ export class PurchasesService {
         baseQuantity: -round4(baseQty),
       },
     });
-    try {
-      await tx.product.update({
-        where: { id: item.productId },
-        data: { version: { increment: 1 }, updatedAt: new Date() },
-      });
-    } catch (_) {}
+    await tx.product.update({
+      where: { id: item.productId },
+      data: { version: { increment: 1 }, updatedAt: new Date() },
+    });
   }
 
   private readonly purchaseInclude = {

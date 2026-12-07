@@ -9,6 +9,7 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
   const mockTx: any = {
     product: {
       findUnique: jest.fn(),
+      update: jest.fn(),
     },
     productUnit: {
       findUnique: jest.fn(),

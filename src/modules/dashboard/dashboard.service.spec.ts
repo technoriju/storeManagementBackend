@@ -8,12 +8,10 @@ describe("DashboardService", () => {
 
   const mockPrisma = {
     sale: {
-      aggregate: jest
-        .fn()
-        .mockResolvedValue({
-          _sum: { grandTotal: 15970.84 },
-          _count: { id: 45 },
-        }),
+      aggregate: jest.fn().mockResolvedValue({
+        _sum: { grandTotal: 15970.84 },
+        _count: { id: 45 },
+      }),
       findMany: jest.fn().mockResolvedValue([]),
       groupBy: jest.fn().mockResolvedValue([]),
     },
@@ -135,5 +133,25 @@ describe("DashboardService", () => {
         }),
       }),
     );
+  });
+
+  it("should exclude soft-deleted sales and purchases from every sale/purchase query", async () => {
+    service.clearCache();
+    jest.clearAllMocks();
+    await service.getMetrics();
+    const calls = [
+      ...(mockPrisma.sale.aggregate as jest.Mock).mock.calls,
+      ...(mockPrisma.sale.findMany as jest.Mock).mock.calls,
+      ...(mockPrisma.sale.groupBy as jest.Mock).mock.calls,
+      ...(mockPrisma.purchase.aggregate as jest.Mock).mock.calls,
+      ...(mockPrisma.purchase.findMany as jest.Mock).mock.calls,
+    ];
+    expect(calls.length).toBe(10);
+    for (const [args] of calls) {
+      expect(args.where.deletedAt).toBeNull();
+    }
+    const [[cogsArgs]] = (mockPrisma.saleItem.findMany as jest.Mock).mock.calls;
+    expect(cogsArgs.where.deletedAt).toBeNull();
+    expect(cogsArgs.where.sale.deletedAt).toBeNull();
   });
 });

@@ -175,12 +175,10 @@ export class SaleReturnsService {
                 baseQuantity: item.baseQuantity,
               },
             });
-            try {
-              await tx.product.update({
-                where: { id: item.productId },
-                data: { version: { increment: 1 }, updatedAt: new Date() },
-              });
-            } catch (_) {}
+            await tx.product.update({
+              where: { id: item.productId },
+              data: { version: { increment: 1 }, updatedAt: new Date() },
+            });
           }
 
           // Cash handed back to the customer is recorded, so the cash book matches (audit RET-04)
@@ -288,12 +286,10 @@ export class SaleReturnsService {
               baseQuantity: -baseQty,
             },
           });
-          try {
-            await tx.product.update({
-              where: { id: retItem.productId },
-              data: { version: { increment: 1 }, updatedAt: new Date() },
-            });
-          } catch (_) {}
+          await tx.product.update({
+            where: { id: retItem.productId },
+            data: { version: { increment: 1 }, updatedAt: new Date() },
+          });
         }
       }
 

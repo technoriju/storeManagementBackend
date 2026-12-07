@@ -108,6 +108,7 @@ export class DashboardService {
                 { createdAt: { gte: todayStart, lte: todayEnd } },
               ],
               status: { not: "CANCELLED" },
+              deletedAt: null,
             },
             _sum: { grandTotal: true },
             _count: { id: true },
@@ -127,6 +128,7 @@ export class DashboardService {
                 { createdAt: { gte: todayStart, lte: todayEnd } },
               ],
               status: { not: "CANCELLED" },
+              deletedAt: null,
             },
             _sum: { grandTotal: true },
           })
@@ -157,6 +159,7 @@ export class DashboardService {
         this.prisma.saleItem
           .findMany({
             where: {
+              deletedAt: null,
               sale: {
                 ...branchFilter,
                 OR: [
@@ -164,6 +167,7 @@ export class DashboardService {
                   { createdAt: { gte: todayStart, lte: todayEnd } },
                 ],
                 status: { not: "CANCELLED" },
+                deletedAt: null,
               },
             },
             select: {
@@ -198,6 +202,7 @@ export class DashboardService {
             where: {
               ...branchFilter,
               status: { not: "CANCELLED" },
+              deletedAt: null,
             },
             _sum: { grandTotal: true },
           })
@@ -209,6 +214,7 @@ export class DashboardService {
             where: {
               ...branchFilter,
               status: { not: "CANCELLED" },
+              deletedAt: null,
             },
             _sum: { grandTotal: true },
           })
@@ -265,6 +271,7 @@ export class DashboardService {
             where: {
               ...branchFilter,
               status: { not: "CANCELLED" },
+              deletedAt: null,
             },
             take: 5,
             orderBy: { id: "desc" },
@@ -287,6 +294,7 @@ export class DashboardService {
               ...branchFilter,
               saleDate: { gte: sevenDaysAgo },
               status: { not: "CANCELLED" },
+              deletedAt: null,
             },
             select: { saleDate: true, grandTotal: true },
           })
@@ -299,6 +307,7 @@ export class DashboardService {
               ...branchFilter,
               purchaseDate: { gte: sevenDaysAgo },
               status: { not: "CANCELLED" },
+              deletedAt: null,
             },
             select: { purchaseDate: true, grandTotal: true },
           })
@@ -311,6 +320,7 @@ export class DashboardService {
               ...branchFilter,
               saleDate: { gte: sixMonthsAgo },
               status: { not: "CANCELLED" },
+              deletedAt: null,
             },
             select: { saleDate: true, grandTotal: true },
           })
@@ -323,6 +333,7 @@ export class DashboardService {
               ...branchFilter,
               purchaseDate: { gte: sixMonthsAgo },
               status: { not: "CANCELLED" },
+              deletedAt: null,
             },
             select: { purchaseDate: true, grandTotal: true },
           })
@@ -360,6 +371,7 @@ export class DashboardService {
               ...branchFilter,
               customerId: { not: null },
               status: { not: "CANCELLED" },
+              deletedAt: null,
             },
             _count: { id: true },
           })

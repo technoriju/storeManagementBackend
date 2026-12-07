@@ -56,14 +56,12 @@ describe("PaymentsService - invoice sync on edit/delete (BUG-12)", () => {
       ],
     }).compile();
     service = mod.get(PaymentsService);
-    jest
-      .spyOn(service, "findOne")
-      .mockResolvedValue({
-        id: 9n,
-        amount: 1000,
-        customerId: 1,
-        supplierId: null,
-      } as any);
+    jest.spyOn(service, "findOne").mockResolvedValue({
+      id: 9n,
+      amount: 1000,
+      customerId: 1,
+      supplierId: null,
+    } as any);
   });
 
   it("deleting a payment reduces the invoice's paid amount and reopens its due", async () => {
@@ -157,16 +155,13 @@ describe("PaymentsService - invoice sync on edit/delete (BUG-12)", () => {
     );
   });
 
-  it("rejects zero/negative amounts on update and in sync()", async () => {
+  it("rejects zero/negative amounts on update", async () => {
     await expect(
       service.update(9n, { amount: -5 } as any),
     ).rejects.toBeInstanceOf(BadRequestException);
-    const createSpy = jest.spyOn(service, "create");
-    const res = await service.sync([
-      { amount: -10, type: "receive" },
-      { amount: 0 },
-    ]);
-    expect(res).toEqual([]);
-    expect(createSpy).not.toHaveBeenCalled();
+  });
+
+  it("no longer exposes the unvalidated sync() bulk path (re-audit RA-02)", () => {
+    expect((service as any).sync).toBeUndefined();
   });
 });

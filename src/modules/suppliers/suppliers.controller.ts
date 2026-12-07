@@ -34,12 +34,6 @@ export class SuppliersController {
     return this.service.recalculateAllBalances();
   }
 
-  @Permissions("suppliers:manage|purchases:create")
-  @Post("sync")
-  sync(@Body() payloads: any[]) {
-    return this.service.sync(payloads);
-  }
-
   @ApiOperation({ summary: "Create a new supplier" })
   @Permissions("suppliers:manage|purchases:create")
   @Post()

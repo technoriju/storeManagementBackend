@@ -14,15 +14,18 @@ import { ShiftsService } from "./shifts.service";
 import { CreateShiftDto } from "./dto/create-shift.dto";
 import { UpdateShiftDto } from "./dto/update-shift.dto";
 import { JwtAuthGuard } from "../../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../../auth/guards/permissions.guard";
+import { Permissions } from "../../auth/decorators/permissions.decorator";
 
 @ApiTags("HRM - Shifts")
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("shifts")
 export class ShiftsController {
   constructor(private readonly service: ShiftsService) {}
 
   @ApiOperation({ summary: "Create shift" })
+  @Permissions("shifts:manage")
   @Post()
   create(@Body() dto: CreateShiftDto) {
     return this.service.create(dto);
@@ -41,12 +44,14 @@ export class ShiftsController {
   }
 
   @ApiOperation({ summary: "Update shift" })
+  @Permissions("shifts:manage")
   @Patch(":id")
   update(@Param("id", ParseIntPipe) id: number, @Body() dto: UpdateShiftDto) {
     return this.service.update(id, dto);
   }
 
   @ApiOperation({ summary: "Delete shift" })
+  @Permissions("shifts:manage")
   @Delete(":id")
   remove(@Param("id", ParseIntPipe) id: number) {
     return this.service.remove(id);

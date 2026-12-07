@@ -227,32 +227,6 @@ export class SuppliersService {
     return { ...created, outstandingBalance: 0 };
   }
 
-  async sync(payloads: any[]) {
-    const results = [];
-    for (const payload of payloads) {
-      const { id, ...data } = payload;
-      if (id) {
-        try {
-          const updated = await this.update(Number(id), data);
-          results.push(updated);
-        } catch (error) {
-          if (error instanceof NotFoundException) {
-            try {
-              const created = await this.create(data);
-              results.push({ ...created, _clientTempId: id });
-            } catch (createError) {}
-          }
-        }
-      } else {
-        try {
-          const created = await this.create(data);
-          results.push(created);
-        } catch (error) {}
-      }
-    }
-    return results;
-  }
-
   async findAll() {
     const suppliers = await this.prisma.supplier.findMany({
       where: { deletedAt: null },

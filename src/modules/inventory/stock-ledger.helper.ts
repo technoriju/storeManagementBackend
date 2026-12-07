@@ -356,3 +356,45 @@ export async function updateAverageCost(
     data: { averageCost: Number(newAvg.toFixed(4)) },
   });
 }
+
+/**
+ * Inverse of updateAverageCost for a purchase line that is taken back out of stock
+ * (purchase delete, cancel, edit reversal, warehouse move). Call BEFORE the stock-out.
+ * Removes baseQty units valued at the line's own unit cost from the weighted average:
+ *   newAvg = (onHand * avg - baseQty * unitCost) / (onHand - baseQty)
+ * The average is left unchanged when nothing would remain on hand, or when the result
+ * is not a valid cost (goods from this line were already sold at the old average).
+ */
+export async function reverseAverageCost(
+  tx: any,
+  productId: bigint,
+  baseQty: number,
+  unitCost: number,
+): Promise<void> {
+  if (!(baseQty > 0) || !(unitCost >= 0) || !tx.product?.findUnique) return;
+  const product = await tx.product.findUnique({
+    where: { id: productId },
+    select: { averageCost: true },
+  });
+  if (product?.averageCost === null || product?.averageCost === undefined)
+    return;
+  const oldAvg = Number(product.averageCost);
+  const balances = tx.stockBalance?.findMany
+    ? await tx.stockBalance.findMany({ where: { productId } })
+    : [];
+  const onHand = Math.max(
+    0,
+    (balances || []).reduce(
+      (s: number, b: any) => s + Number(b.quantity || 0),
+      0,
+    ),
+  );
+  const remaining = onHand - baseQty;
+  if (!(remaining > 0)) return;
+  const newAvg = (onHand * oldAvg - baseQty * unitCost) / remaining;
+  if (!Number.isFinite(newAvg) || newAvg < 0) return;
+  await tx.product.update({
+    where: { id: productId },
+    data: { averageCost: Number(newAvg.toFixed(4)) },
+  });
+}

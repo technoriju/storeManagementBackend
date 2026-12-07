@@ -23,13 +23,6 @@ import { Permissions } from "../auth/decorators/permissions.decorator";
 export class PaymentsController {
   constructor(private readonly paymentsService: PaymentsService) {}
 
-  @ApiOperation({ summary: "Sync payments (create/update)" })
-  @Permissions("payments:manage")
-  @Post("sync")
-  sync(@Body() payloads: any[]) {
-    return this.paymentsService.sync(payloads);
-  }
-
   @ApiOperation({ summary: "Create a new payment" })
   @Permissions("payments:manage")
   @Post()

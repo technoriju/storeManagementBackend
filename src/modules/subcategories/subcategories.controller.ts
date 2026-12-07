@@ -13,15 +13,18 @@ import { SubCategoriesService } from "./subcategories.service";
 import { CreateSubCategoriesDto } from "./dto/create-subcategory.dto";
 import { UpdateSubCategoriesDto } from "./dto/update-subcategory.dto";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../auth/guards/permissions.guard";
+import { Permissions } from "../auth/decorators/permissions.decorator";
 
 @ApiTags("SubCategories")
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("subcategories")
 export class SubCategoriesController {
   constructor(private readonly subcategoriesService: SubCategoriesService) {}
 
   @ApiOperation({ summary: "Create a new subcategory" })
+  @Permissions("products:create|products:edit")
   @Post()
   create(@Body() createSubCategoriesDto: CreateSubCategoriesDto) {
     return this.subcategoriesService.create(createSubCategoriesDto);
@@ -40,6 +43,7 @@ export class SubCategoriesController {
   }
 
   @ApiOperation({ summary: "Update a subcategory by id" })
+  @Permissions("products:edit")
   @Patch(":id")
   update(
     @Param("id") id: any,
@@ -49,6 +53,7 @@ export class SubCategoriesController {
   }
 
   @ApiOperation({ summary: "Delete a subcategory by id" })
+  @Permissions("products:delete")
   @Delete(":id")
   remove(@Param("id") id: any) {
     return this.subcategoriesService.remove(+id);

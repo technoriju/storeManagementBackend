@@ -280,12 +280,10 @@ export class SalesService {
             });
           }
           for (const item of resolvedItems) {
-            try {
-              await tx.product.update({
-                where: { id: item.productId },
-                data: { version: { increment: 1 }, updatedAt: new Date() },
-              });
-            } catch (_) {}
+            await tx.product.update({
+              where: { id: item.productId },
+              data: { version: { increment: 1 }, updatedAt: new Date() },
+            });
           }
         }
 
@@ -816,12 +814,10 @@ export class SalesService {
         existing.items.forEach((i: any) => affectedProductIds.add(i.productId));
         resolvedItems.forEach((i) => affectedProductIds.add(i.productId));
         for (const pId of affectedProductIds) {
-          try {
-            await tx.product.update({
-              where: { id: pId },
-              data: { version: { increment: 1 }, updatedAt: new Date() },
-            });
-          } catch (_) {}
+          await tx.product.update({
+            where: { id: pId },
+            data: { version: { increment: 1 }, updatedAt: new Date() },
+          });
         }
 
         await tx.saleItem.deleteMany({ where: { saleId: targetSaleId } });

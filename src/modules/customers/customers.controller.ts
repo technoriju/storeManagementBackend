@@ -34,12 +34,6 @@ export class CustomersController {
     return this.service.recalculateAllBalances();
   }
 
-  @Permissions("customers:manage|pos:create")
-  @Post("sync")
-  sync(@Body() payloads: any[]) {
-    return this.service.sync(payloads);
-  }
-
   @ApiOperation({ summary: "Create a new customer" })
   @Permissions("customers:manage|pos:create")
   @Post()

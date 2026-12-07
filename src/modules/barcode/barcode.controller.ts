@@ -14,6 +14,8 @@ import {
   GenerateUniqueBarcodeDto,
 } from "./dto/generate-barcode.dto";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../auth/guards/permissions.guard";
+import { Permissions } from "../auth/decorators/permissions.decorator";
 
 @ApiTags("Barcode")
 @Controller("barcode")
@@ -43,8 +45,9 @@ export class BarcodeController {
   }
 
   @ApiOperation({ summary: "Assign or generate barcode for product" })
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
   @ApiBearerAuth()
+  @Permissions("products:edit")
   @Post("assign/:productId")
   assignBarcode(
     @Param("productId", ParseIntPipe) productId: number,

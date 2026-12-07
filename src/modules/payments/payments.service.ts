@@ -384,54 +384,6 @@ export class PaymentsService {
     }
   }
 
-  async sync(payloads: any[]) {
-    if (!Array.isArray(payloads)) {
-      throw new BadRequestException("Payload must be an array of payments");
-    }
-    const results = [];
-    for (const payload of payloads) {
-      const { id, backendId, ...data } = payload || {};
-      if (!(Number(data.amount) > 0)) {
-        this.logger.warn(
-          `sync: skipped payment ${id ?? "(no id)"} with invalid amount ${data.amount}`,
-        );
-        continue;
-      }
-      const targetId = backendId || (id && Number(id) > 0 ? Number(id) : null);
-      if (targetId) {
-        try {
-          const updated = await this.update(BigInt(targetId), data);
-          results.push(updated);
-        } catch (error) {
-          if (error instanceof NotFoundException) {
-            try {
-              const created = await this.create(data);
-              results.push({ ...created, _clientTempId: id });
-            } catch (createError: any) {
-              this.logger.error(
-                `sync: create failed for payment ${id}: ${createError?.message}`,
-              );
-            }
-          } else {
-            this.logger.error(
-              `sync: update failed for payment ${targetId}: ${(error as any)?.message}`,
-            );
-          }
-        }
-      } else {
-        try {
-          const created = await this.create(data);
-          results.push({ ...created, _clientTempId: id });
-        } catch (error: any) {
-          this.logger.error(
-            `sync: create failed for payment ${id}: ${error?.message}`,
-          );
-        }
-      }
-    }
-    return results;
-  }
-
   async findAll() {
     const items = await this.prisma.payment.findMany({
       where: { deletedAt: null },
