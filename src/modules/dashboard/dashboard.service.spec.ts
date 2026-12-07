@@ -8,7 +8,12 @@ describe("DashboardService", () => {
 
   const mockPrisma = {
     sale: {
-      aggregate: jest.fn().mockResolvedValue({ _sum: { grandTotal: 15970.84 }, _count: { id: 45 } }),
+      aggregate: jest
+        .fn()
+        .mockResolvedValue({
+          _sum: { grandTotal: 15970.84 },
+          _count: { id: 45 },
+        }),
       findMany: jest.fn().mockResolvedValue([]),
       groupBy: jest.fn().mockResolvedValue([]),
     },
@@ -30,7 +35,9 @@ describe("DashboardService", () => {
     },
     customer: {
       count: jest.fn().mockResolvedValue(10),
-      aggregate: jest.fn().mockResolvedValue({ _sum: { outstandingBalance: 7833.59 } }),
+      aggregate: jest
+        .fn()
+        .mockResolvedValue({ _sum: { outstandingBalance: 7833.59 } }),
     },
     supplier: {
       count: jest.fn().mockResolvedValue(2),
@@ -98,7 +105,10 @@ describe("DashboardService", () => {
         quantity: 2,
         unitPrice: 250,
         total: 500,
-        product: { purchasePrice: null, prices: [{ priceType: "PURCHASE", price: 150 }] },
+        product: {
+          purchasePrice: null,
+          prices: [{ priceType: "PURCHASE", price: 150 }],
+        },
       },
     ]);
 
@@ -123,7 +133,7 @@ describe("DashboardService", () => {
           ]),
           status: { not: "CANCELLED" },
         }),
-      })
+      }),
     );
   });
 });

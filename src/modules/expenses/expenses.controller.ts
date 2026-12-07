@@ -95,10 +95,7 @@ export class ExpensesController {
   @Permissions("expenses:manage")
   @Patch(":id")
   @Put(":id")
-  update(
-    @Param("id") id: string,
-    @Body() updateExpenseDto: UpdateExpenseDto,
-  ) {
+  update(@Param("id") id: string, @Body() updateExpenseDto: UpdateExpenseDto) {
     return this.expensesService.update(id, updateExpenseDto);
   }
 

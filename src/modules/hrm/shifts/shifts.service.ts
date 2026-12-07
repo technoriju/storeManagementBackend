@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException, ConflictException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+} from "@nestjs/common";
 import { PrismaService } from "../../../infrastructure/data-access/prisma/prisma.service";
 import { CreateShiftDto } from "./dto/create-shift.dto";
 import { UpdateShiftDto } from "./dto/update-shift.dto";
@@ -91,7 +95,7 @@ export class ShiftsService {
 
     if (shift._count.employees > 0) {
       throw new ConflictException(
-        `Cannot delete shift "${shift.name}" with ${shift._count.employees} assigned employees`
+        `Cannot delete shift "${shift.name}" with ${shift._count.employees} assigned employees`,
       );
     }
 

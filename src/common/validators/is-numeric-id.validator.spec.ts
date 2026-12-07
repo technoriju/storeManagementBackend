@@ -26,7 +26,9 @@ describe("IsNumericId Validator", () => {
     dto.id = "abc";
     const errors = await validate(dto);
     expect(errors.length).toBeGreaterThan(0);
-    expect(errors[0].constraints?.isNumericId).toContain("must be a valid numeric ID");
+    expect(errors[0].constraints?.isNumericId).toContain(
+      "must be a valid numeric ID",
+    );
   });
 
   it("should fail on 0 or negative numbers", async () => {

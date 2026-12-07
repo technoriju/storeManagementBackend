@@ -1,5 +1,10 @@
 import { AllExceptionsFilter } from "./all-exceptions.filter";
-import { BadRequestException, UnauthorizedException, HttpException, HttpStatus } from "@nestjs/common";
+import {
+  BadRequestException,
+  UnauthorizedException,
+  HttpException,
+  HttpStatus,
+} from "@nestjs/common";
 
 describe("AllExceptionsFilter", () => {
   let filter: AllExceptionsFilter;

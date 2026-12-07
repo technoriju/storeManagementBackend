@@ -24,7 +24,10 @@ export class SuppliersController {
   constructor(private readonly service: SuppliersService) {}
 
   @ApiOperation({ summary: "Sync suppliers (create/update)" })
-  @ApiOperation({ summary: "Recalculate every supplier balance from the ledger and list the changes" })
+  @ApiOperation({
+    summary:
+      "Recalculate every supplier balance from the ledger and list the changes",
+  })
   @Post("recalculate-balances")
   @Permissions("suppliers:manage")
   recalculateBalances() {

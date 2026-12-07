@@ -9,7 +9,12 @@ import {
   UseGuards,
   ParseIntPipe,
 } from "@nestjs/common";
-import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from "@nestjs/swagger";
+import {
+  ApiTags,
+  ApiOperation,
+  ApiBearerAuth,
+  ApiQuery,
+} from "@nestjs/swagger";
 import { HolidaysService } from "./holidays.service";
 import { CreateHolidayDto } from "./dto/create-holiday.dto";
 import { JwtAuthGuard } from "../../auth/guards/jwt-auth.guard";
@@ -31,10 +36,7 @@ export class HolidaysController {
   @ApiQuery({ name: "type", required: false, type: String })
   @ApiQuery({ name: "year", required: false, type: Number })
   @Get()
-  findAll(
-    @Query("type") type?: string,
-    @Query("year") year?: string
-  ) {
+  findAll(@Query("type") type?: string, @Query("year") year?: string) {
     return this.service.findAll(type, year ? +year : undefined);
   }
 

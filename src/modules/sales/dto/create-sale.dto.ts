@@ -1,6 +1,16 @@
-import { IsString, IsInt, IsOptional, IsDateString, IsNumber, IsArray, ValidateNested, Min, ArrayMinSize } from 'class-validator';
-import { Type } from 'class-transformer';
-import { IsNumericId } from '../../../common/validators/is-numeric-id.validator';
+import {
+  IsString,
+  IsInt,
+  IsOptional,
+  IsDateString,
+  IsNumber,
+  IsArray,
+  ValidateNested,
+  Min,
+  ArrayMinSize,
+} from "class-validator";
+import { Type } from "class-transformer";
+import { IsNumericId } from "../../../common/validators/is-numeric-id.validator";
 
 export class SaleItemDto {
   @IsNumericId()
@@ -133,4 +143,3 @@ export class CreateSaleDto {
   @IsNumber()
   balanceAdjustment?: number;
 }
-

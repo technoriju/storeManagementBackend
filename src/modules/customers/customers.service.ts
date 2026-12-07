@@ -1,10 +1,22 @@
-import { Injectable, NotFoundException, ConflictException, Logger } from "@nestjs/common";
-import { isStockedStatus, POSTED_STATUS_VALUES } from "../inventory/stock-ledger.helper";
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+  Logger,
+} from "@nestjs/common";
+import {
+  isStockedStatus,
+  POSTED_STATUS_VALUES,
+} from "../inventory/stock-ledger.helper";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateCustomerDto } from "./dto/create-customer.dto";
 import { UpdateCustomerDto } from "./dto/update-customer.dto";
 
-export function calculateCustomerLedger(sales: any[], payments: any[], openingBalance: any = 0): number {
+export function calculateCustomerLedger(
+  sales: any[],
+  payments: any[],
+  openingBalance: any = 0,
+): number {
   // Only posted documents (Completed / Received) are owed - same rule as stock (audit SAL-08)
   const validSales = (sales || []).filter((d) => isStockedStatus(d.status));
 
@@ -26,9 +38,13 @@ export function calculateCustomerLedger(sales: any[], payments: any[], openingBa
 
   const adjustmentRefs = new Set(
     sortedPayments
-      .filter((p) => p.paymentMethod?.toLowerCase() === "adjustment" || p.method?.toLowerCase() === "adjustment")
+      .filter(
+        (p) =>
+          p.paymentMethod?.toLowerCase() === "adjustment" ||
+          p.method?.toLowerCase() === "adjustment",
+      )
       .map((p) => String(p.referenceNumber || p.reference || ""))
-      .filter(Boolean)
+      .filter(Boolean),
   );
 
   // Opening balance carried in from before the system (audit PAY-04)
@@ -59,7 +75,8 @@ export function calculateCustomerLedger(sales: any[], payments: any[], openingBa
     // Check for manual balance adjustment on sale if not already recorded in payments
     const invNum = String(s.invoiceNumber || "");
     if (Boolean(s.showPreviousBalance) && !adjustmentRefs.has(invNum)) {
-      const enteredPrev = Number(s.previousDue || 0) - Number(s.advancePayment || 0);
+      const enteredPrev =
+        Number(s.previousDue || 0) - Number(s.advancePayment || 0);
       const delta = enteredPrev - runningBalance;
       if (Math.abs(delta) > 0.001) {
         runningBalance += delta;
@@ -69,9 +86,12 @@ export function calculateCustomerLedger(sales: any[], payments: any[], openingBa
     const gt = Number(s.grandTotal || s.total || 0);
     let ret = 0;
     if (s.returns && Array.isArray(s.returns)) {
-      ret = s.returns.reduce((sum: number, r: any) => sum + Number(r.totalAmount || 0), 0);
+      ret = s.returns.reduce(
+        (sum: number, r: any) => sum + Number(r.totalAmount || 0),
+        0,
+      );
     }
-    runningBalance += (gt - ret);
+    runningBalance += gt - ret;
   }
 
   // Apply remaining payments made after the last sale
@@ -92,14 +112,22 @@ export function calculateCustomerLedger(sales: any[], payments: any[], openingBa
 
 export async function recalculateCustomerBalance(
   prisma: any,
-  customerId: number
+  customerId: number,
 ): Promise<number> {
   const customer = await prisma.customer.findUnique({
     where: { id: customerId },
     include: {
       payments: {
         where: { deletedAt: null },
-        select: { id: true, amount: true, type: true, referenceNumber: true, paymentDate: true, createdAt: true, paymentMethod: true },
+        select: {
+          id: true,
+          amount: true,
+          type: true,
+          referenceNumber: true,
+          paymentDate: true,
+          createdAt: true,
+          paymentMethod: true,
+        },
       },
       sales: {
         where: {
@@ -128,7 +156,11 @@ export async function recalculateCustomerBalance(
   });
 
   if (!customer) return 0;
-  const balance = calculateCustomerLedger(customer.sales, customer.payments, (customer as any).openingBalance);
+  const balance = calculateCustomerLedger(
+    customer.sales,
+    customer.payments,
+    (customer as any).openingBalance,
+  );
   await prisma.customer.update({
     where: { id: customerId },
     data: {
@@ -153,24 +185,40 @@ export class CustomersService {
       where: { deletedAt: null },
       select: { id: true, name: true, outstandingBalance: true },
     });
-    const changed: Array<{ id: number; name: string; before: number; after: number }> = [];
+    const changed: Array<{
+      id: number;
+      name: string;
+      before: number;
+      after: number;
+    }> = [];
     for (const r of rows) {
       const before = Number(r.outstandingBalance || 0);
       const after = await recalculateCustomerBalance(this.prisma, r.id);
-      if (Math.abs(after - before) > 0.009) changed.push({ id: r.id, name: r.name, before, after });
+      if (Math.abs(after - before) > 0.009)
+        changed.push({ id: r.id, name: r.name, before, after });
     }
-    this.logger.log(`Recalculated ${rows.length} customer balances; ${changed.length} changed`);
+    this.logger.log(
+      `Recalculated ${rows.length} customer balances; ${changed.length} changed`,
+    );
     return { total: rows.length, changed };
   }
 
   async create(createCustomerDto: CreateCustomerDto) {
     // Two real customers can share a name; only the same phone (or the same name with no phone
     // on either record, i.e. a retried request) is treated as the same customer (audit PAY-06).
-    const phone = (createCustomerDto as any).phone ? String((createCustomerDto as any).phone).trim() : "";
+    const phone = (createCustomerDto as any).phone
+      ? String((createCustomerDto as any).phone).trim()
+      : "";
     const existing = phone
-      ? await this.prisma.customer.findFirst({ where: { phone, deletedAt: null } })
+      ? await this.prisma.customer.findFirst({
+          where: { phone, deletedAt: null },
+        })
       : await this.prisma.customer.findFirst({
-          where: { name: createCustomerDto.name, deletedAt: null, OR: [{ phone: null }, { phone: "" }] },
+          where: {
+            name: createCustomerDto.name,
+            deletedAt: null,
+            OR: [{ phone: null }, { phone: "" }],
+          },
         });
     if (existing) {
       return existing;
@@ -219,7 +267,10 @@ export class CustomersService {
     return calculateCustomerLedger(sales, payments);
   }
 
-  public async recalculateBalance(customerId: number, tx?: any): Promise<number> {
+  public async recalculateBalance(
+    customerId: number,
+    tx?: any,
+  ): Promise<number> {
     return recalculateCustomerBalance(tx || this.prisma, customerId);
   }
 
@@ -253,7 +304,11 @@ export class CustomersService {
 
     if (updateCustomerDto.name && updateCustomerDto.name !== item.name) {
       const existing = await this.prisma.customer.findFirst({
-        where: { name: updateCustomerDto.name, id: { not: id }, deletedAt: null },
+        where: {
+          name: updateCustomerDto.name,
+          id: { not: id },
+          deletedAt: null,
+        },
       });
       if (existing) {
         throw new ConflictException("Customer name already exists");

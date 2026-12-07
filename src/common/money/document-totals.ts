@@ -13,7 +13,13 @@ import { BadRequestException } from "@nestjs/common";
  * non-negative gap between grandTotal and the computed total is taken as shipping.
  */
 export interface TotalsInput {
-  items: Array<{ quantity: any; unitPrice: any; discount?: any; taxAmount?: any; total: any }>;
+  items: Array<{
+    quantity: any;
+    unitPrice: any;
+    discount?: any;
+    taxAmount?: any;
+    total: any;
+  }>;
   subTotal?: any;
   taxTotal?: any;
   discountTotal?: any;
@@ -21,10 +27,14 @@ export interface TotalsInput {
   shipping?: any;
 }
 
-const num = (v: any) => (v === undefined || v === null || v === "" ? 0 : Number(v));
+const num = (v: any) =>
+  v === undefined || v === null || v === "" ? 0 : Number(v);
 const close = (a: number, b: number, tol: number) => Math.abs(a - b) <= tol;
 
-export function validateDocumentTotals(dto: TotalsInput, label = "Document"): number {
+export function validateDocumentTotals(
+  dto: TotalsInput,
+  label = "Document",
+): number {
   const items = dto.items || [];
   let gross = 0;
   let lineDiscounts = 0;
@@ -35,11 +45,20 @@ export function validateDocumentTotals(dto: TotalsInput, label = "Document"): nu
     const p = num(it.unitPrice);
     const d = num(it.discount);
     const t = num(it.taxAmount);
-    if (!Number.isFinite(q) || !Number.isFinite(p) || !Number.isFinite(d) || !Number.isFinite(t)) {
-      throw new BadRequestException(`${label} line ${i + 1}: amounts must be numbers`);
+    if (
+      !Number.isFinite(q) ||
+      !Number.isFinite(p) ||
+      !Number.isFinite(d) ||
+      !Number.isFinite(t)
+    ) {
+      throw new BadRequestException(
+        `${label} line ${i + 1}: amounts must be numbers`,
+      );
     }
     if (p < 0 || d < 0 || t < 0) {
-      throw new BadRequestException(`${label} line ${i + 1}: price, discount and tax cannot be negative`);
+      throw new BadRequestException(
+        `${label} line ${i + 1}: price, discount and tax cannot be negative`,
+      );
     }
     const expected = Math.max(0, q * p - d) + t;
     if (!close(num(it.total), expected, 0.05 + expected * 0.0005)) {
@@ -64,22 +83,36 @@ export function validateDocumentTotals(dto: TotalsInput, label = "Document"): nu
     );
   }
   if (discountTotal < 0 || taxTotal < 0) {
-    throw new BadRequestException(`${label}: discountTotal and taxTotal cannot be negative`);
+    throw new BadRequestException(
+      `${label}: discountTotal and taxTotal cannot be negative`,
+    );
   }
   if (discountTotal + tolDoc < lineDiscounts) {
-    throw new BadRequestException(`${label}: discountTotal is less than the sum of line discounts`);
+    throw new BadRequestException(
+      `${label}: discountTotal is less than the sum of line discounts`,
+    );
   }
   if (taxTotal + tolDoc < lineTax) {
-    throw new BadRequestException(`${label}: taxTotal is less than the sum of line taxes`);
+    throw new BadRequestException(
+      `${label}: taxTotal is less than the sum of line taxes`,
+    );
   }
 
   const beforeShipping = subTotal - discountTotal + taxTotal;
   let shipping: number;
-  if (dto.shipping === undefined || dto.shipping === null || dto.shipping === "") {
-    shipping = Math.max(0, Number((grandTotal - Math.max(0, beforeShipping)).toFixed(2)));
+  if (
+    dto.shipping === undefined ||
+    dto.shipping === null ||
+    dto.shipping === ""
+  ) {
+    shipping = Math.max(
+      0,
+      Number((grandTotal - Math.max(0, beforeShipping)).toFixed(2)),
+    );
   } else {
     shipping = num(dto.shipping);
-    if (shipping < 0) throw new BadRequestException(`${label}: shipping cannot be negative`);
+    if (shipping < 0)
+      throw new BadRequestException(`${label}: shipping cannot be negative`);
   }
   const expectedGrand = Math.max(0, beforeShipping + shipping);
   if (!close(grandTotal, expectedGrand, tolDoc + expectedGrand * 0.0005)) {
@@ -91,9 +124,18 @@ export function validateDocumentTotals(dto: TotalsInput, label = "Document"): nu
 }
 
 /** Due and payment status are always derived on the server (audit SAL-03). */
-export function derivePaymentState(grandTotal: number, paid: number, returned = 0) {
+export function derivePaymentState(
+  grandTotal: number,
+  paid: number,
+  returned = 0,
+) {
   const effective = Math.max(0, Number((grandTotal - returned).toFixed(2)));
   const due = Math.max(0, Number((effective - paid).toFixed(2)));
-  const paymentStatus = due === 0 && (paid > 0 || effective === 0) ? "Paid" : paid > 0 ? "Partial" : "Unpaid";
+  const paymentStatus =
+    due === 0 && (paid > 0 || effective === 0)
+      ? "Paid"
+      : paid > 0
+        ? "Partial"
+        : "Unpaid";
   return { due, paymentStatus };
 }

@@ -10,7 +10,12 @@ import {
   UseGuards,
   ParseIntPipe,
 } from "@nestjs/common";
-import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from "@nestjs/swagger";
+import {
+  ApiTags,
+  ApiOperation,
+  ApiBearerAuth,
+  ApiQuery,
+} from "@nestjs/swagger";
 import { EmployeesService } from "./employees.service";
 import { CreateEmployeeDto } from "./dto/create-employee.dto";
 import { UpdateEmployeeDto } from "./dto/update-employee.dto";
@@ -37,7 +42,7 @@ export class EmployeesController {
   findAll(
     @Query("departmentId") departmentId?: string,
     @Query("status") status?: string,
-    @Query("search") search?: string
+    @Query("search") search?: string,
   ) {
     return this.service.findAll({
       departmentId: departmentId ? +departmentId : undefined,
@@ -54,7 +59,10 @@ export class EmployeesController {
 
   @ApiOperation({ summary: "Update employee details" })
   @Patch(":id")
-  update(@Param("id", ParseIntPipe) id: number, @Body() dto: UpdateEmployeeDto) {
+  update(
+    @Param("id", ParseIntPipe) id: number,
+    @Body() dto: UpdateEmployeeDto,
+  ) {
     return this.service.update(id, dto);
   }
 

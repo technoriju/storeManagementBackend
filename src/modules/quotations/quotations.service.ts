@@ -13,19 +13,25 @@ export class QuotationsService {
     return this.prisma.$transaction(async (tx) => {
       let resolvedCustomerId: number | null = null;
       if (quotationData.customerId) {
-        const cust = await tx.customer.findUnique({ where: { id: quotationData.customerId } });
+        const cust = await tx.customer.findUnique({
+          where: { id: quotationData.customerId },
+        });
         resolvedCustomerId = cust ? cust.id : null;
       }
 
       let resolvedBranchId: number | null = null;
       if (quotationData.branchId) {
-        const br = await tx.branch.findUnique({ where: { id: quotationData.branchId } });
+        const br = await tx.branch.findUnique({
+          where: { id: quotationData.branchId },
+        });
         resolvedBranchId = br ? br.id : null;
       }
 
       let resolvedWarehouseId: number | null = null;
       if (quotationData.warehouseId) {
-        const wh = await tx.warehouse.findUnique({ where: { id: quotationData.warehouseId } });
+        const wh = await tx.warehouse.findUnique({
+          where: { id: quotationData.warehouseId },
+        });
         resolvedWarehouseId = wh ? wh.id : null;
       }
 
@@ -36,11 +42,15 @@ export class QuotationsService {
           branchId: resolvedBranchId,
           warehouseId: resolvedWarehouseId,
           date: new Date(quotationData.date),
-          expiryDate: quotationData.expiryDate ? new Date(quotationData.expiryDate) : null,
+          expiryDate: quotationData.expiryDate
+            ? new Date(quotationData.expiryDate)
+            : null,
           items: {
             create: items.map((item) => ({
               productId: BigInt(item.productId),
-              productUnitId: item.productUnitId ? BigInt(item.productUnitId) : null,
+              productUnitId: item.productUnitId
+                ? BigInt(item.productUnitId)
+                : null,
               quantity: item.quantity,
               unitPrice: item.unitPrice,
               discount: item.discount || 0,

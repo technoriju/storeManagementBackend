@@ -74,7 +74,11 @@ export class PrismaService
             action: params.action,
             entityType: params.model,
             entityId: String(entityId),
-            details: JSON.parse(JSON.stringify(params.args, (_k, v) => (typeof v === "bigint" ? v.toString() : v))),
+            details: JSON.parse(
+              JSON.stringify(params.args, (_k, v) =>
+                typeof v === "bigint" ? v.toString() : v,
+              ),
+            ),
           };
           // Inside an interactive transaction: keep the row until the transaction commits, so a
           // rolled-back write is never logged as if it happened (audit AUD-01)
@@ -98,7 +102,9 @@ export class PrismaService
     (this as any).$transaction = async (arg: any, options?: any) => {
       if (typeof arg !== "function") return original(arg, options);
       const buffer = { rows: [] as any[] };
-      const result = await auditTxBuffer.run(buffer, () => original(arg, options));
+      const result = await auditTxBuffer.run(buffer, () =>
+        original(arg, options),
+      );
       if (buffer.rows.length > 0) {
         try {
           await this.auditLog.createMany({ data: buffer.rows });

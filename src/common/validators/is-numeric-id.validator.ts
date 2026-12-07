@@ -9,7 +9,7 @@ import {
  * Handles BigInt IDs sent as strings (e.g. from Flutter/Drift or JSON BigInt serialization) or numbers.
  */
 export function IsNumericId(validationOptions?: ValidationOptions) {
-  return function (object: Object, propertyName: string) {
+  return function (object: object, propertyName: string) {
     registerDecorator({
       name: "isNumericId",
       target: object.constructor,

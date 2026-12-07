@@ -48,7 +48,7 @@ export class BarcodeController {
   @Post("assign/:productId")
   assignBarcode(
     @Param("productId", ParseIntPipe) productId: number,
-    @Body("barcode") barcode?: string
+    @Body("barcode") barcode?: string,
   ) {
     return this.barcodeService.assignBarcodeToProduct(productId, barcode);
   }

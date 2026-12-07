@@ -10,7 +10,12 @@ import {
   UseGuards,
   ParseIntPipe,
 } from "@nestjs/common";
-import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from "@nestjs/swagger";
+import {
+  ApiTags,
+  ApiOperation,
+  ApiBearerAuth,
+  ApiQuery,
+} from "@nestjs/swagger";
 import { PayrollService } from "./payroll.service";
 import { CreatePayrollDto, MarkPayrollPaidDto } from "./dto/payroll.dto";
 import { JwtAuthGuard } from "../../auth/guards/jwt-auth.guard";
@@ -38,7 +43,7 @@ export class PayrollController {
     @Query("month") month?: string,
     @Query("year") year?: string,
     @Query("status") status?: string,
-    @Query("employeeId") employeeId?: string
+    @Query("employeeId") employeeId?: string,
   ) {
     return this.service.findAll({
       month,
@@ -58,7 +63,7 @@ export class PayrollController {
   @Patch(":id/pay")
   markPaid(
     @Param("id", ParseIntPipe) id: number,
-    @Body() dto: MarkPayrollPaidDto
+    @Body() dto: MarkPayrollPaidDto,
   ) {
     return this.service.markPaid(id, dto);
   }

@@ -1,8 +1,16 @@
-import { IsString, IsNotEmpty, IsOptional, IsNumber, IsEmail } from "class-validator";
+import {
+  IsString,
+  IsNotEmpty,
+  IsOptional,
+  IsNumber,
+  IsEmail,
+} from "class-validator";
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 
 export class CreateEmployeeDto {
-  @ApiPropertyOptional({ description: "Employee code. Auto-generated if not provided" })
+  @ApiPropertyOptional({
+    description: "Employee code. Auto-generated if not provided",
+  })
   @IsString()
   @IsOptional()
   employeeCode?: string;

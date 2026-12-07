@@ -10,9 +10,18 @@ import {
   UseGuards,
   ParseIntPipe,
 } from "@nestjs/common";
-import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from "@nestjs/swagger";
+import {
+  ApiTags,
+  ApiOperation,
+  ApiBearerAuth,
+  ApiQuery,
+} from "@nestjs/swagger";
 import { LeavesService } from "./leaves.service";
-import { CreateLeaveTypeDto, CreateLeaveRequestDto, UpdateLeaveStatusDto } from "./dto/leave.dto";
+import {
+  CreateLeaveTypeDto,
+  CreateLeaveRequestDto,
+  UpdateLeaveStatusDto,
+} from "./dto/leave.dto";
 import { JwtAuthGuard } from "../../auth/guards/jwt-auth.guard";
 
 @ApiTags("HRM - Leaves")
@@ -54,16 +63,19 @@ export class LeavesController {
   @Get()
   findAllRequests(
     @Query("status") status?: string,
-    @Query("employeeId") employeeId?: string
+    @Query("employeeId") employeeId?: string,
   ) {
-    return this.service.findAllRequests(status, employeeId ? +employeeId : undefined);
+    return this.service.findAllRequests(
+      status,
+      employeeId ? +employeeId : undefined,
+    );
   }
 
   @ApiOperation({ summary: "Approve or reject leave request" })
   @Patch(":id/status")
   updateStatus(
     @Param("id", ParseIntPipe) id: number,
-    @Body() dto: UpdateLeaveStatusDto
+    @Body() dto: UpdateLeaveStatusDto,
   ) {
     return this.service.updateStatus(id, dto);
   }

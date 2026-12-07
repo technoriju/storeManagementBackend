@@ -72,7 +72,11 @@ describe("InventoryService", () => {
           brand: { id: 1, name: "Sony" },
           baseUnit: { id: 1, name: "Piece", shortName: "pcs" },
           stockBalances: [
-            { warehouseId: 1, quantity: 20, warehouse: { id: 1, name: "Main Warehouse" } },
+            {
+              warehouseId: 1,
+              quantity: 20,
+              warehouse: { id: 1, name: "Main Warehouse" },
+            },
           ],
         },
         {
@@ -88,7 +92,11 @@ describe("InventoryService", () => {
           brand: null,
           baseUnit: { id: 1, name: "Piece", shortName: "pcs" },
           stockBalances: [
-            { warehouseId: 1, quantity: 4, warehouse: { id: 1, name: "Main Warehouse" } },
+            {
+              warehouseId: 1,
+              quantity: 4,
+              warehouse: { id: 1, name: "Main Warehouse" },
+            },
           ],
         },
         {
@@ -99,7 +107,11 @@ describe("InventoryService", () => {
           retailPrice: 300,
           lowStockLevel: 2,
           stockBalances: [
-            { warehouseId: 1, quantity: 0, warehouse: { id: 1, name: "Main Warehouse" } },
+            {
+              warehouseId: 1,
+              quantity: 0,
+              warehouse: { id: 1, name: "Main Warehouse" },
+            },
           ],
         },
       ]);
@@ -179,8 +191,12 @@ describe("InventoryService", () => {
       mockPrisma.$transaction.mockImplementation(async (callback: any) => {
         return callback({
           stockBalance: {
-            findFirst: jest.fn().mockResolvedValue({ id: BigInt(10), quantity: 15 }),
-            update: jest.fn().mockResolvedValue({ id: BigInt(10), quantity: 25 }),
+            findFirst: jest
+              .fn()
+              .mockResolvedValue({ id: BigInt(10), quantity: 15 }),
+            update: jest
+              .fn()
+              .mockResolvedValue({ id: BigInt(10), quantity: 25 }),
             updateMany: jest.fn().mockResolvedValue({ count: 1 }),
           },
           stockTransaction: {
@@ -216,14 +232,18 @@ describe("InventoryService", () => {
 
       const tx = {
         stockBalance: {
-          findFirst: jest.fn().mockResolvedValue(
-            currentQuantity === null
-              ? null
-              : { id: BigInt(10), quantity: currentQuantity },
-          ),
+          findFirst: jest
+            .fn()
+            .mockResolvedValue(
+              currentQuantity === null
+                ? null
+                : { id: BigInt(10), quantity: currentQuantity },
+            ),
           create: jest.fn().mockResolvedValue({ id: BigInt(11) }),
           update: jest.fn().mockResolvedValue({ id: BigInt(10) }),
-          updateMany: jest.fn().mockResolvedValue({ count: currentQuantity === null ? 0 : 1 }),
+          updateMany: jest
+            .fn()
+            .mockResolvedValue({ count: currentQuantity === null ? 0 : 1 }),
         },
         stockTransaction: {
           create: jest.fn().mockResolvedValue({ id: BigInt(102) }),
@@ -233,7 +253,9 @@ describe("InventoryService", () => {
         },
       };
 
-      mockPrisma.$transaction.mockImplementation(async (callback: any) => callback(tx));
+      mockPrisma.$transaction.mockImplementation(async (callback: any) =>
+        callback(tx),
+      );
       return tx;
     };
 
@@ -247,12 +269,18 @@ describe("InventoryService", () => {
         clientRequestId: "adj:1",
       });
       expect(tx.stockTransaction.create).toHaveBeenCalledWith(
-        expect.objectContaining({ data: expect.objectContaining({ clientRequestId: "adj:1" }) }),
+        expect.objectContaining({
+          data: expect.objectContaining({ clientRequestId: "adj:1" }),
+        }),
       );
 
       mockPrisma.$transaction.mockClear();
       mockPrisma.stockTransaction.findUnique.mockResolvedValueOnce({
-        id: BigInt(102), productId: BigInt(1), warehouseId: 1, baseQuantity: 7, referenceId: "ADJ-x",
+        id: BigInt(102),
+        productId: BigInt(1),
+        warehouseId: 1,
+        baseQuantity: 7,
+        referenceId: "ADJ-x",
       });
       const res = await service.adjustStock({
         productId: 1,
@@ -315,12 +343,23 @@ describe("InventoryService", () => {
     it("records who made the adjustment and why", async () => {
       const tx = setupAdjustment(10);
       await service.adjustStock(
-        { productId: 1, adjustmentType: StockAdjustmentType.SUBTRACT, quantity: 2, reason: "Damaged", notes: "box torn" },
+        {
+          productId: 1,
+          adjustmentType: StockAdjustmentType.SUBTRACT,
+          quantity: 2,
+          reason: "Damaged",
+          notes: "box torn",
+        },
         42,
       );
       expect(tx.stockTransaction.create).toHaveBeenCalledWith(
         expect.objectContaining({
-          data: expect.objectContaining({ userId: 42, reason: "Damaged", notes: "box torn", baseQuantity: -2 }),
+          data: expect.objectContaining({
+            userId: 42,
+            reason: "Damaged",
+            notes: "box torn",
+            baseQuantity: -2,
+          }),
         }),
       );
     });
@@ -388,8 +427,12 @@ describe("InventoryService", () => {
       mockPrisma.$transaction.mockImplementation(async (callback: any) => {
         return callback({
           stockBalance: {
-            findFirst: jest.fn().mockResolvedValue({ id: BigInt(10), quantity: 50 }),
-            update: jest.fn().mockResolvedValue({ id: BigInt(10), quantity: 40 }),
+            findFirst: jest
+              .fn()
+              .mockResolvedValue({ id: BigInt(10), quantity: 50 }),
+            update: jest
+              .fn()
+              .mockResolvedValue({ id: BigInt(10), quantity: 40 }),
             updateMany: jest.fn().mockResolvedValue({ count: 1 }),
           },
           stockTransaction: {

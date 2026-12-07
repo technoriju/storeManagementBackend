@@ -13,7 +13,9 @@ export class AttendanceService {
     });
 
     if (!emp) {
-      throw new NotFoundException(`Employee with ID ${dto.employeeId} not found`);
+      throw new NotFoundException(
+        `Employee with ID ${dto.employeeId} not found`,
+      );
     }
 
     const employeeName = `${emp.firstName} ${emp.lastName}`.trim();
@@ -73,7 +75,11 @@ export class AttendanceService {
     });
   }
 
-  async findAll(params?: { date?: string; employeeId?: number; status?: string }) {
+  async findAll(params?: {
+    date?: string;
+    employeeId?: number;
+    status?: string;
+  }) {
     const where: any = { deletedAt: null };
 
     if (params?.date) {

@@ -1,4 +1,16 @@
-import { Controller, Get, Post, Body, Patch, Put, Param, Delete, Query, UseGuards, Req } from "@nestjs/common";
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Patch,
+  Put,
+  Param,
+  Delete,
+  Query,
+  UseGuards,
+  Req,
+} from "@nestjs/common";
 import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { PurchasesService } from "./purchases.service";
 import { CreatePurchaseDto } from "./dto/create-purchase.dto";
@@ -37,7 +49,11 @@ export class PurchasesController {
   @Permissions("purchases:edit")
   @Put(":id")
   @Patch(":id")
-  update(@Param("id") id: string, @Body() updatePurchaseDto: UpdatePurchaseDto, @Req() req: any) {
+  update(
+    @Param("id") id: string,
+    @Body() updatePurchaseDto: UpdatePurchaseDto,
+    @Req() req: any,
+  ) {
     return this.purchasesService.update(id, updatePurchaseDto, req?.user);
   }
 

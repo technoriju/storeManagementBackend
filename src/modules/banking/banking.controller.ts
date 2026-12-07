@@ -53,10 +53,7 @@ export class BankingController {
   @Permissions("banking:manage")
   @Patch("accounts/:id")
   @Put("accounts/:id")
-  updateAccount(
-    @Param("id") id: string,
-    @Body() dto: UpdateBankAccountDto,
-  ) {
+  updateAccount(@Param("id") id: string, @Body() dto: UpdateBankAccountDto) {
     return this.bankingService.updateAccount(+id, dto);
   }
 
@@ -67,12 +64,11 @@ export class BankingController {
     return this.bankingService.removeAccount(+id);
   }
 
-  @ApiOperation({ summary: "Get detailed account statement with running balance" })
+  @ApiOperation({
+    summary: "Get detailed account statement with running balance",
+  })
   @Get("accounts/:id/statement")
-  getAccountStatement(
-    @Param("id") id: string,
-    @Query() query?: any,
-  ) {
+  getAccountStatement(@Param("id") id: string, @Query() query?: any) {
     return this.bankingService.getAccountStatement(+id, query);
   }
 

@@ -45,7 +45,10 @@ export class UsersController {
   }
 
   @ApiOperation({ summary: "Get user by ID" })
-  @ApiResponse({ status: 200, description: "User details with role and branch" })
+  @ApiResponse({
+    status: 200,
+    description: "User details with role and branch",
+  })
   @Get(":id")
   findOne(@Param("id", ParseIntPipe) id: number) {
     return this.usersService.findOne(id);
@@ -63,10 +66,7 @@ export class UsersController {
   @ApiResponse({ status: 200, description: "User successfully updated" })
   @Permissions("users:manage")
   @Put(":id")
-  update(
-    @Param("id", ParseIntPipe) id: number,
-    @Body() dto: UpdateUserDto,
-  ) {
+  update(@Param("id", ParseIntPipe) id: number, @Body() dto: UpdateUserDto) {
     return this.usersService.update(id, dto);
   }
 

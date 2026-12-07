@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException, ConflictException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+} from "@nestjs/common";
 import { PrismaService } from "../../../infrastructure/data-access/prisma/prisma.service";
 import { CreateDepartmentDto } from "./dto/create-department.dto";
 import { UpdateDepartmentDto } from "./dto/update-department.dto";
@@ -12,7 +16,9 @@ export class DepartmentsService {
       where: { code: dto.code, deletedAt: null },
     });
     if (existing) {
-      throw new ConflictException(`Department code "${dto.code}" already exists`);
+      throw new ConflictException(
+        `Department code "${dto.code}" already exists`,
+      );
     }
 
     return this.prisma.department.create({
@@ -69,7 +75,9 @@ export class DepartmentsService {
         where: { code: dto.code, id: { not: id }, deletedAt: null },
       });
       if (codeExists) {
-        throw new ConflictException(`Department code "${dto.code}" already exists`);
+        throw new ConflictException(
+          `Department code "${dto.code}" already exists`,
+        );
       }
     }
 
@@ -94,7 +102,7 @@ export class DepartmentsService {
 
     if (dept._count.employees > 0) {
       throw new ConflictException(
-        `Cannot delete department "${dept.name}" with ${dept._count.employees} assigned employees`
+        `Cannot delete department "${dept.name}" with ${dept._count.employees} assigned employees`,
       );
     }
 

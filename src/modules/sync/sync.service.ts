@@ -15,7 +15,9 @@ export class SyncService {
         results.push({ id: change.id, status: "COMPLETED" });
       } catch (error) {
         if (error instanceof ConflictException) {
-          this.logger.warn(`Conflict processing change ${change.id}: ${error.message}`);
+          this.logger.warn(
+            `Conflict processing change ${change.id}: ${error.message}`,
+          );
         } else {
           this.logger.error(`Failed to process change ${change.id}:`, error);
         }

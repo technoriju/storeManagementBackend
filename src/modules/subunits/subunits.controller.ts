@@ -1,4 +1,13 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards } from "@nestjs/common";
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  Patch,
+  Post,
+  UseGuards,
+} from "@nestjs/common";
 import { ApiBearerAuth, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
 import { CreateSubUnitDto } from "./dto/create-subunit.dto";
@@ -14,18 +23,28 @@ export class SubUnitsController {
 
   @ApiOperation({ summary: "Create a sub-unit" })
   @Post()
-  create(@Body() dto: CreateSubUnitDto) { return this.service.create(dto); }
+  create(@Body() dto: CreateSubUnitDto) {
+    return this.service.create(dto);
+  }
 
   @ApiOperation({ summary: "Get all sub-units" })
   @Get()
-  findAll() { return this.service.findAll(); }
+  findAll() {
+    return this.service.findAll();
+  }
 
   @Get(":id")
-  findOne(@Param("id") id: string) { return this.service.findOne(+id); }
+  findOne(@Param("id") id: string) {
+    return this.service.findOne(+id);
+  }
 
   @Patch(":id")
-  update(@Param("id") id: string, @Body() dto: UpdateSubUnitDto) { return this.service.update(+id, dto); }
+  update(@Param("id") id: string, @Body() dto: UpdateSubUnitDto) {
+    return this.service.update(+id, dto);
+  }
 
   @Delete(":id")
-  remove(@Param("id") id: string) { return this.service.remove(+id); }
+  remove(@Param("id") id: string) {
+    return this.service.remove(+id);
+  }
 }

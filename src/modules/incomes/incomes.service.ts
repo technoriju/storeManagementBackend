@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException, ConflictException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+} from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateIncomeDto } from "./dto/create-income.dto";
 import { UpdateIncomeDto } from "./dto/update-income.dto";
@@ -123,16 +127,23 @@ export class IncomesService {
       version: { increment: 1 },
     };
 
-    if (updateIncomeDto.amount !== undefined) updateData.amount = updateIncomeDto.amount;
-    if (updateIncomeDto.category !== undefined) updateData.category = updateIncomeDto.category;
-    if (updateIncomeDto.description !== undefined) updateData.description = updateIncomeDto.description;
-    if (updateIncomeDto.reference !== undefined) updateData.reference = updateIncomeDto.reference;
+    if (updateIncomeDto.amount !== undefined)
+      updateData.amount = updateIncomeDto.amount;
+    if (updateIncomeDto.category !== undefined)
+      updateData.category = updateIncomeDto.category;
+    if (updateIncomeDto.description !== undefined)
+      updateData.description = updateIncomeDto.description;
+    if (updateIncomeDto.reference !== undefined)
+      updateData.reference = updateIncomeDto.reference;
     if (updateIncomeDto.incomeDate !== undefined) {
       updateData.incomeDate = new Date(updateIncomeDto.incomeDate);
     }
-    if (updateIncomeDto.status !== undefined) updateData.status = updateIncomeDto.status;
-    if (updateIncomeDto.branchId !== undefined) updateData.branchId = updateIncomeDto.branchId;
-    if (updateIncomeDto.userId !== undefined) updateData.userId = updateIncomeDto.userId;
+    if (updateIncomeDto.status !== undefined)
+      updateData.status = updateIncomeDto.status;
+    if (updateIncomeDto.branchId !== undefined)
+      updateData.branchId = updateIncomeDto.branchId;
+    if (updateIncomeDto.userId !== undefined)
+      updateData.userId = updateIncomeDto.userId;
 
     return this.prisma.income.update({
       where: { id: BigInt(id) },
@@ -207,7 +218,9 @@ export class IncomesService {
       where: { name: dto.name, deletedAt: null },
     });
     if (existing) {
-      throw new ConflictException(`Income Category "${dto.name}" already exists`);
+      throw new ConflictException(
+        `Income Category "${dto.name}" already exists`,
+      );
     }
 
     return this.prisma.incomeCategory.create({
@@ -228,7 +241,9 @@ export class IncomesService {
         where: { name: dto.name, id: { not: id }, deletedAt: null },
       });
       if (existing) {
-        throw new ConflictException(`Income Category "${dto.name}" already exists`);
+        throw new ConflictException(
+          `Income Category "${dto.name}" already exists`,
+        );
       }
     }
 

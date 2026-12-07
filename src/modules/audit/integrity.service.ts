@@ -21,7 +21,12 @@ export class IntegrityService {
     const [balances, sums] = await Promise.all([
       this.prisma.stockBalance.findMany({
         where: { deletedAt: null },
-        select: { productId: true, warehouseId: true, quantity: true, product: { select: { name: true } } },
+        select: {
+          productId: true,
+          warehouseId: true,
+          quantity: true,
+          product: { select: { name: true } },
+        },
       }),
       this.prisma.stockTransaction.groupBy({
         by: ["productId", "warehouseId"],
@@ -30,7 +35,11 @@ export class IntegrityService {
       }),
     ]);
     const expected = new Map<string, number>();
-    for (const s of sums) expected.set(`${s.productId}:${s.warehouseId}`, Number(s._sum.baseQuantity || 0));
+    for (const s of sums)
+      expected.set(
+        `${s.productId}:${s.warehouseId}`,
+        Number(s._sum.baseQuantity || 0),
+      );
 
     const mismatches = [];
     for (const b of balances) {
@@ -49,7 +58,12 @@ export class IntegrityService {
     }
     const negative = balances
       .filter((b) => Number(b.quantity) < 0)
-      .map((b) => ({ productId: b.productId.toString(), productName: b.product?.name, warehouseId: b.warehouseId, balance: Number(b.quantity) }));
+      .map((b) => ({
+        productId: b.productId.toString(),
+        productName: b.product?.name,
+        warehouseId: b.warehouseId,
+        balance: Number(b.quantity),
+      }));
     return { checked: balances.length, mismatches, negative };
   }
 
@@ -63,25 +77,59 @@ export class IntegrityService {
         openingBalance: true,
         payments: {
           where: { deletedAt: null },
-          select: { id: true, amount: true, type: true, referenceNumber: true, paymentDate: true, createdAt: true, paymentMethod: true },
+          select: {
+            id: true,
+            amount: true,
+            type: true,
+            referenceNumber: true,
+            paymentDate: true,
+            createdAt: true,
+            paymentMethod: true,
+          },
         },
         sales: {
           where: { deletedAt: null, status: { in: POSTED_STATUS_VALUES } },
           select: {
-            id: true, invoiceNumber: true, status: true, due: true, grandTotal: true, previousDue: true,
-            advancePayment: true, showPreviousBalance: true, saleDate: true, createdAt: true,
-            returns: { where: { deletedAt: null }, select: { totalAmount: true } },
+            id: true,
+            invoiceNumber: true,
+            status: true,
+            due: true,
+            grandTotal: true,
+            previousDue: true,
+            advancePayment: true,
+            showPreviousBalance: true,
+            saleDate: true,
+            createdAt: true,
+            returns: {
+              where: { deletedAt: null },
+              select: { totalAmount: true },
+            },
           },
         },
       },
     });
     const issues = [];
     for (const c of customers) {
-      const ledger = calculateCustomerLedger(c.sales, c.payments, c.openingBalance);
+      const ledger = calculateCustomerLedger(
+        c.sales,
+        c.payments,
+        c.openingBalance,
+      );
       const stored = Number(c.outstandingBalance || 0);
-      const invoiceDues = Number(c.sales.reduce((s, x) => s + Number(x.due || 0), 0).toFixed(2));
-      if (Math.abs(ledger - stored) > 0.009 || Math.abs(ledger - invoiceDues) > 0.009) {
-        issues.push({ customerId: c.id, name: c.name, storedBalance: stored, ledgerBalance: ledger, sumOfInvoiceDues: invoiceDues });
+      const invoiceDues = Number(
+        c.sales.reduce((s, x) => s + Number(x.due || 0), 0).toFixed(2),
+      );
+      if (
+        Math.abs(ledger - stored) > 0.009 ||
+        Math.abs(ledger - invoiceDues) > 0.009
+      ) {
+        issues.push({
+          customerId: c.id,
+          name: c.name,
+          storedBalance: stored,
+          ledgerBalance: ledger,
+          sumOfInvoiceDues: invoiceDues,
+        });
       }
     }
     return { checked: customers.length, issues };
@@ -90,7 +138,10 @@ export class IntegrityService {
   async checkDataIntegrity() {
     const stock = await this.checkStock();
     const receivables = await this.checkReceivables();
-    const total = stock.mismatches.length + stock.negative.length + receivables.issues.length;
+    const total =
+      stock.mismatches.length +
+      stock.negative.length +
+      receivables.issues.length;
     if (total > 0) this.logger.warn(`Integrity check: ${total} issue(s) found`);
     else this.logger.log("Integrity check passed");
     return { stock, receivables };

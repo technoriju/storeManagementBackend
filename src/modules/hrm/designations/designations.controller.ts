@@ -10,7 +10,12 @@ import {
   UseGuards,
   ParseIntPipe,
 } from "@nestjs/common";
-import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from "@nestjs/swagger";
+import {
+  ApiTags,
+  ApiOperation,
+  ApiBearerAuth,
+  ApiQuery,
+} from "@nestjs/swagger";
 import { DesignationsService } from "./designations.service";
 import { CreateDesignationDto } from "./dto/create-designation.dto";
 import { UpdateDesignationDto } from "./dto/update-designation.dto";
@@ -44,7 +49,10 @@ export class DesignationsController {
 
   @ApiOperation({ summary: "Update designation" })
   @Patch(":id")
-  update(@Param("id", ParseIntPipe) id: number, @Body() dto: UpdateDesignationDto) {
+  update(
+    @Param("id", ParseIntPipe) id: number,
+    @Body() dto: UpdateDesignationDto,
+  ) {
     return this.service.update(id, dto);
   }
 

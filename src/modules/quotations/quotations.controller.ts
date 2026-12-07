@@ -1,4 +1,13 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete, UseGuards } from "@nestjs/common";
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Patch,
+  Param,
+  Delete,
+  UseGuards,
+} from "@nestjs/common";
 import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { QuotationsService } from "./quotations.service";
 import { CreateQuotationDto } from "./dto/create-quotation.dto";
@@ -36,7 +45,10 @@ export class QuotationsController {
   @ApiOperation({ summary: "Update a quotation by id" })
   @Permissions("quotations:view")
   @Patch(":id")
-  update(@Param("id") id: string, @Body() updateQuotationDto: UpdateQuotationDto) {
+  update(
+    @Param("id") id: string,
+    @Body() updateQuotationDto: UpdateQuotationDto,
+  ) {
     return this.quotationsService.update(BigInt(id), updateQuotationDto);
   }
 

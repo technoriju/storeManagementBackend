@@ -9,7 +9,9 @@ export class JwtAuthGuard extends AuthGuard("jwt") {
       // so an unauthenticated request was treated as admin by default (audit SEC-00).
       const devBypass =
         process.env.NODE_ENV !== "production" &&
-        String(process.env.AUTH_DEV_BYPASS ?? "").trim().toLowerCase() === "true";
+        String(process.env.AUTH_DEV_BYPASS ?? "")
+          .trim()
+          .toLowerCase() === "true";
       if (devBypass) {
         return {
           id: 1,
@@ -30,4 +32,3 @@ export class JwtAuthGuard extends AuthGuard("jwt") {
     return user;
   }
 }
-

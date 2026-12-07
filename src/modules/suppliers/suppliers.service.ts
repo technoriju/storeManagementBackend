@@ -1,12 +1,26 @@
-import { Injectable, NotFoundException, ConflictException, Logger } from "@nestjs/common";
-import { isStockedStatus, POSTED_STATUS_VALUES } from "../inventory/stock-ledger.helper";
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+  Logger,
+} from "@nestjs/common";
+import {
+  isStockedStatus,
+  POSTED_STATUS_VALUES,
+} from "../inventory/stock-ledger.helper";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateSupplierDto } from "./dto/create-supplier.dto";
 import { UpdateSupplierDto } from "./dto/update-supplier.dto";
 
-export function calculateSupplierLedger(purchases: any[], payments: any[], openingBalance: any = 0): number {
+export function calculateSupplierLedger(
+  purchases: any[],
+  payments: any[],
+  openingBalance: any = 0,
+): number {
   // Only posted documents (Completed / Received) are owed - same rule as stock (audit SAL-08)
-  const validPurchases = (purchases || []).filter((d) => isStockedStatus(d.status));
+  const validPurchases = (purchases || []).filter((d) =>
+    isStockedStatus(d.status),
+  );
 
   // Sort purchases chronologically by date/createdAt/id
   const sortedPurchases = [...validPurchases].sort((a, b) => {
@@ -26,9 +40,13 @@ export function calculateSupplierLedger(purchases: any[], payments: any[], openi
 
   const adjustmentRefs = new Set(
     sortedPayments
-      .filter((p) => p.paymentMethod?.toLowerCase() === "adjustment" || p.method?.toLowerCase() === "adjustment")
+      .filter(
+        (p) =>
+          p.paymentMethod?.toLowerCase() === "adjustment" ||
+          p.method?.toLowerCase() === "adjustment",
+      )
       .map((p) => String(p.referenceNumber || p.reference || ""))
-      .filter(Boolean)
+      .filter(Boolean),
   );
 
   // Opening balance carried in from before the system (audit PAY-04)
@@ -47,7 +65,11 @@ export function calculateSupplierLedger(purchases: any[], payments: any[], openi
         const t = (p.type || "pay").toLowerCase();
         if (t === "pay" || t === "paid" || t === "adjustment_debit") {
           runningBalance -= amt;
-        } else if (t === "receive" || t === "received" || t === "adjustment_credit") {
+        } else if (
+          t === "receive" ||
+          t === "received" ||
+          t === "adjustment_credit"
+        ) {
           runningBalance += amt;
         }
         pIdx++;
@@ -59,7 +81,8 @@ export function calculateSupplierLedger(purchases: any[], payments: any[], openi
     // Check for manual balance adjustment on purchase if not already recorded in payments
     const invNum = String(pur.invoiceNumber || "");
     if (Boolean(pur.showPreviousBalance) && !adjustmentRefs.has(invNum)) {
-      const enteredPrev = Number(pur.previousDue || 0) - Number(pur.advancePayment || 0);
+      const enteredPrev =
+        Number(pur.previousDue || 0) - Number(pur.advancePayment || 0);
       const delta = enteredPrev - runningBalance;
       if (Math.abs(delta) > 0.001) {
         runningBalance += delta;
@@ -69,9 +92,12 @@ export function calculateSupplierLedger(purchases: any[], payments: any[], openi
     const gt = Number(pur.grandTotal || pur.total || 0);
     let ret = 0;
     if (pur.returns && Array.isArray(pur.returns)) {
-      ret = pur.returns.reduce((sum: number, r: any) => sum + Number(r.totalAmount || 0), 0);
+      ret = pur.returns.reduce(
+        (sum: number, r: any) => sum + Number(r.totalAmount || 0),
+        0,
+      );
     }
-    runningBalance += (gt - ret);
+    runningBalance += gt - ret;
   }
 
   // Apply remaining payments made after the last purchase
@@ -81,7 +107,11 @@ export function calculateSupplierLedger(purchases: any[], payments: any[], openi
     const t = (p.type || "pay").toLowerCase();
     if (t === "pay" || t === "paid" || t === "adjustment_debit") {
       runningBalance -= amt;
-    } else if (t === "receive" || t === "received" || t === "adjustment_credit") {
+    } else if (
+      t === "receive" ||
+      t === "received" ||
+      t === "adjustment_credit"
+    ) {
       runningBalance += amt;
     }
     pIdx++;
@@ -92,14 +122,22 @@ export function calculateSupplierLedger(purchases: any[], payments: any[], openi
 
 export async function recalculateSupplierBalance(
   prisma: any,
-  supplierId: number
+  supplierId: number,
 ): Promise<number> {
   const supplier = await prisma.supplier.findUnique({
     where: { id: supplierId },
     include: {
       payments: {
         where: { deletedAt: null },
-        select: { id: true, amount: true, type: true, referenceNumber: true, paymentDate: true, createdAt: true, paymentMethod: true },
+        select: {
+          id: true,
+          amount: true,
+          type: true,
+          referenceNumber: true,
+          paymentDate: true,
+          createdAt: true,
+          paymentMethod: true,
+        },
       },
       purchases: {
         where: {
@@ -128,7 +166,11 @@ export async function recalculateSupplierBalance(
   });
 
   if (!supplier) return 0;
-  const balance = calculateSupplierLedger(supplier.purchases, supplier.payments, (supplier as any).openingBalance);
+  const balance = calculateSupplierLedger(
+    supplier.purchases,
+    supplier.payments,
+    (supplier as any).openingBalance,
+  );
   await prisma.supplier.update({
     where: { id: supplierId },
     data: {
@@ -153,13 +195,21 @@ export class SuppliersService {
       where: { deletedAt: null },
       select: { id: true, name: true, outstandingBalance: true },
     });
-    const changed: Array<{ id: number; name: string; before: number; after: number }> = [];
+    const changed: Array<{
+      id: number;
+      name: string;
+      before: number;
+      after: number;
+    }> = [];
     for (const r of rows) {
       const before = Number(r.outstandingBalance || 0);
       const after = await recalculateSupplierBalance(this.prisma, r.id);
-      if (Math.abs(after - before) > 0.009) changed.push({ id: r.id, name: r.name, before, after });
+      if (Math.abs(after - before) > 0.009)
+        changed.push({ id: r.id, name: r.name, before, after });
     }
-    this.logger.log(`Recalculated ${rows.length} supplier balances; ${changed.length} changed`);
+    this.logger.log(
+      `Recalculated ${rows.length} supplier balances; ${changed.length} changed`,
+    );
     return { total: rows.length, changed };
   }
 
@@ -241,7 +291,11 @@ export class SuppliersService {
 
     if (updateSupplierDto.name && updateSupplierDto.name !== item.name) {
       const existing = await this.prisma.supplier.findFirst({
-        where: { name: updateSupplierDto.name, id: { not: id }, deletedAt: null },
+        where: {
+          name: updateSupplierDto.name,
+          id: { not: id },
+          deletedAt: null,
+        },
       });
       if (existing) {
         throw new ConflictException("Supplier name already exists");

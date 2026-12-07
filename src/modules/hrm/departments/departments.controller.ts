@@ -42,7 +42,10 @@ export class DepartmentsController {
 
   @ApiOperation({ summary: "Update department" })
   @Patch(":id")
-  update(@Param("id", ParseIntPipe) id: number, @Body() dto: UpdateDepartmentDto) {
+  update(
+    @Param("id", ParseIntPipe) id: number,
+    @Body() dto: UpdateDepartmentDto,
+  ) {
     return this.service.update(id, dto);
   }
 

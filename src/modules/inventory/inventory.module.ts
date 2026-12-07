@@ -1,5 +1,8 @@
 import { Module } from "@nestjs/common";
-import { InventoryController, StockDirectController } from "./inventory.controller";
+import {
+  InventoryController,
+  StockDirectController,
+} from "./inventory.controller";
 import { InventoryService } from "./inventory.service";
 import { PrismaModule } from "../../infrastructure/data-access/prisma/prisma.module";
 

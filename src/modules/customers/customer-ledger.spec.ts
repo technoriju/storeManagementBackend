@@ -4,7 +4,9 @@ describe("recalculateCustomerBalance - soft deleted returns (BUG-03)", () => {
   it("asks the database for ACTIVE returns only, so a deleted return no longer reduces the balance", async () => {
     const prisma: any = {
       customer: {
-        findUnique: jest.fn().mockResolvedValue({ id: 1, sales: [], payments: [] }),
+        findUnique: jest
+          .fn()
+          .mockResolvedValue({ id: 1, sales: [], payments: [] }),
         update: jest.fn(),
       },
     };

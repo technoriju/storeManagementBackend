@@ -3,7 +3,8 @@ import {
   Get,
   Post,
   Body,
-  Put, Patch,
+  Put,
+  Patch,
   Param,
   Delete,
   Query,
@@ -31,17 +32,20 @@ export class ProductsController {
     return this.productsService.create(createProductsDto);
   }
 
-  @ApiOperation({ summary: "Bulk import products (auto-creates category/brand/unit, handles blanks)" })
+  @ApiOperation({
+    summary:
+      "Bulk import products (auto-creates category/brand/unit, handles blanks)",
+  })
   @Permissions("products:create")
   @Post("bulk-import")
   bulkImport(@Body() body: any) {
     const items = Array.isArray(body)
       ? body
       : body?.items && Array.isArray(body.items)
-      ? body.items
-      : body?.products && Array.isArray(body.products)
-      ? body.products
-      : [body];
+        ? body.items
+        : body?.products && Array.isArray(body.products)
+          ? body.products
+          : [body];
     return this.productsService.bulkImport(items);
   }
 
@@ -52,10 +56,10 @@ export class ProductsController {
     const items = Array.isArray(body)
       ? body
       : body?.items && Array.isArray(body.items)
-      ? body.items
-      : body?.products && Array.isArray(body.products)
-      ? body.products
-      : [body];
+        ? body.items
+        : body?.products && Array.isArray(body.products)
+          ? body.products
+          : [body];
     return this.productsService.bulkImport(items);
   }
 
@@ -66,10 +70,10 @@ export class ProductsController {
     const items = Array.isArray(body)
       ? body
       : body?.items && Array.isArray(body.items)
-      ? body.items
-      : body?.products && Array.isArray(body.products)
-      ? body.products
-      : [body];
+        ? body.items
+        : body?.products && Array.isArray(body.products)
+          ? body.products
+          : [body];
     return this.productsService.bulkImport(items);
   }
 

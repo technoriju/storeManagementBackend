@@ -35,7 +35,10 @@ describe("InventoryController", () => {
   });
 
   it("should call getStocks on getStocksRoute()", async () => {
-    mockInventoryService.getStocks.mockResolvedValue({ items: [], summary: {} });
+    mockInventoryService.getStocks.mockResolvedValue({
+      items: [],
+      summary: {},
+    });
     const res = await controller.getStocksRoute({});
     expect(service.getStocks).toHaveBeenCalledWith({});
     expect(res).toEqual({ items: [], summary: {} });

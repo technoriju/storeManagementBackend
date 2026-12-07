@@ -22,7 +22,10 @@ export class CreateShiftDto {
   @IsNotEmpty()
   endTime: string;
 
-  @ApiPropertyOptional({ description: "Grace period for late check-in (minutes)", default: 15 })
+  @ApiPropertyOptional({
+    description: "Grace period for late check-in (minutes)",
+    default: 15,
+  })
   @IsNumber()
   @IsOptional()
   lateToleranceMinutes?: number;

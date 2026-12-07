@@ -10,31 +10,70 @@ describe("PaymentsService - invoice sync on edit/delete (BUG-12)", () => {
 
   beforeEach(async () => {
     tx = {
-      payment: { update: jest.fn(), create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
-      salePayment: { findMany: jest.fn().mockResolvedValue([]), update: jest.fn(), create: jest.fn() },
-      purchasePayment: { findMany: jest.fn().mockResolvedValue([]), update: jest.fn(), create: jest.fn() },
-      sale: { findUnique: jest.fn(), update: jest.fn(), findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      payment: {
+        update: jest.fn(),
+        create: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      salePayment: {
+        findMany: jest.fn().mockResolvedValue([]),
+        update: jest.fn(),
+        create: jest.fn(),
+      },
+      purchasePayment: {
+        findMany: jest.fn().mockResolvedValue([]),
+        update: jest.fn(),
+        create: jest.fn(),
+      },
+      sale: {
+        findUnique: jest.fn(),
+        update: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([]),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
       saleReturn: { findMany: jest.fn().mockResolvedValue([]) },
       purchase: { findUnique: jest.fn(), update: jest.fn() },
       purchaseReturn: { findMany: jest.fn().mockResolvedValue([]) },
-      customer: { findUnique: jest.fn((a: any) => Promise.resolve({ id: a.where.id, sales: [], payments: [] })), update: jest.fn() },
-      supplier: { findUnique: jest.fn().mockResolvedValue(null), update: jest.fn() },
+      customer: {
+        findUnique: jest.fn((a: any) =>
+          Promise.resolve({ id: a.where.id, sales: [], payments: [] }),
+        ),
+        update: jest.fn(),
+      },
+      supplier: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        update: jest.fn(),
+      },
     };
     prisma = {
       payment: { findFirst: jest.fn(), findUnique: jest.fn() },
       $transaction: jest.fn((cb: any) => cb(tx)),
     };
     const mod = await Test.createTestingModule({
-      providers: [PaymentsService, { provide: PrismaService, useValue: prisma }],
+      providers: [
+        PaymentsService,
+        { provide: PrismaService, useValue: prisma },
+      ],
     }).compile();
     service = mod.get(PaymentsService);
-    jest.spyOn(service, "findOne").mockResolvedValue({ id: 9n, amount: 1000, customerId: 1, supplierId: null } as any);
+    jest
+      .spyOn(service, "findOne")
+      .mockResolvedValue({
+        id: 9n,
+        amount: 1000,
+        customerId: 1,
+        supplierId: null,
+      } as any);
   });
 
   it("deleting a payment reduces the invoice's paid amount and reopens its due", async () => {
     tx.payment.update.mockResolvedValue({ id: 9n });
     tx.salePayment.findMany.mockResolvedValue([{ saleId: 3n, paymentId: 9n }]);
-    tx.sale.findUnique.mockResolvedValue({ id: 3n, paid: 1000, grandTotal: 1000 });
+    tx.sale.findUnique.mockResolvedValue({
+      id: 3n,
+      paid: 1000,
+      grandTotal: 1000,
+    });
     await service.remove(9n);
     expect(tx.sale.update).toHaveBeenCalledWith({
       where: { id: 3n },
@@ -43,9 +82,17 @@ describe("PaymentsService - invoice sync on edit/delete (BUG-12)", () => {
   });
 
   it("editing the amount adjusts the invoice (1000 -> 400 leaves 600 due, Partial)", async () => {
-    tx.payment.update.mockResolvedValue({ id: 9n, customerId: 1, supplierId: null });
+    tx.payment.update.mockResolvedValue({
+      id: 9n,
+      customerId: 1,
+      supplierId: null,
+    });
     tx.salePayment.findMany.mockResolvedValue([{ saleId: 3n, paymentId: 9n }]);
-    tx.sale.findUnique.mockResolvedValue({ id: 3n, paid: 1000, grandTotal: 1000 });
+    tx.sale.findUnique.mockResolvedValue({
+      id: 3n,
+      paid: 1000,
+      grandTotal: 1000,
+    });
     await service.update(9n, { amount: 400 } as any);
     expect(tx.sale.update).toHaveBeenCalledWith({
       where: { id: 3n },
@@ -54,23 +101,43 @@ describe("PaymentsService - invoice sync on edit/delete (BUG-12)", () => {
   });
 
   it("re-assigning a payment recalculates BOTH the old and the new customer", async () => {
-    tx.payment.update.mockResolvedValue({ id: 9n, customerId: 2, supplierId: null });
+    tx.payment.update.mockResolvedValue({
+      id: 9n,
+      customerId: 2,
+      supplierId: null,
+    });
     await service.update(9n, { customerId: 2 } as any);
     // ledger recalculations (calls that load the ledger), not the existence check of the new customer
-    const ids = tx.customer.findUnique.mock.calls.filter((c: any) => c[0].include).map((c: any) => c[0].where.id).sort();
+    const ids = tx.customer.findUnique.mock.calls
+      .filter((c: any) => c[0].include)
+      .map((c: any) => c[0].where.id)
+      .sort();
     expect(ids).toEqual([1, 2]);
   });
 
   it("PAY-01/03: a receipt is allocated across invoices with allocatedAmount and is never split or edited", async () => {
-    tx.payment.create.mockResolvedValue({ id: 50n, amount: 700, type: "receive", customerId: 1 });
+    tx.payment.create.mockResolvedValue({
+      id: 50n,
+      amount: 700,
+      type: "receive",
+      customerId: 1,
+    });
     tx.sale.findMany.mockResolvedValue([
       { id: 1n, paid: 0, due: 500 },
       { id: 2n, paid: 0, due: 400 },
     ]);
     tx.sale.findUnique.mockImplementation((a: any) =>
-      Promise.resolve(a.where.id === 1n ? { id: 1n, paid: 500, due: 0 } : { id: 2n, paid: 200, due: 200 }),
+      Promise.resolve(
+        a.where.id === 1n
+          ? { id: 1n, paid: 500, due: 0 }
+          : { id: 2n, paid: 200, due: 200 },
+      ),
     );
-    await service.create({ amount: 700, type: "receive", customerId: 1 } as any);
+    await service.create({
+      amount: 700,
+      type: "receive",
+      customerId: 1,
+    } as any);
 
     expect(tx.payment.create).toHaveBeenCalledTimes(1);
     expect(tx.payment.update).not.toHaveBeenCalled();
@@ -78,16 +145,27 @@ describe("PaymentsService - invoice sync on edit/delete (BUG-12)", () => {
       where: { id: 1n, due: { gte: 500 } },
       data: { paid: { increment: 500 }, due: { decrement: 500 } },
     });
-    expect(tx.salePayment.create).toHaveBeenCalledWith({ data: { saleId: 1n, paymentId: 50n, allocatedAmount: 500 } });
-    expect(tx.salePayment.create).toHaveBeenCalledWith({ data: { saleId: 2n, paymentId: 50n, allocatedAmount: 200 } });
+    expect(tx.salePayment.create).toHaveBeenCalledWith({
+      data: { saleId: 1n, paymentId: 50n, allocatedAmount: 500 },
+    });
+    expect(tx.salePayment.create).toHaveBeenCalledWith({
+      data: { saleId: 2n, paymentId: 50n, allocatedAmount: 200 },
+    });
     // only posted invoices are considered
-    expect(tx.sale.findMany.mock.calls[0][0].where.status.in).toContain("Completed");
+    expect(tx.sale.findMany.mock.calls[0][0].where.status.in).toContain(
+      "Completed",
+    );
   });
 
   it("rejects zero/negative amounts on update and in sync()", async () => {
-    await expect(service.update(9n, { amount: -5 } as any)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      service.update(9n, { amount: -5 } as any),
+    ).rejects.toBeInstanceOf(BadRequestException);
     const createSpy = jest.spyOn(service, "create");
-    const res = await service.sync([{ amount: -10, type: "receive" }, { amount: 0 }]);
+    const res = await service.sync([
+      { amount: -10, type: "receive" },
+      { amount: 0 },
+    ]);
     expect(res).toEqual([]);
     expect(createSpy).not.toHaveBeenCalled();
   });

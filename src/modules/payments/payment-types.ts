@@ -7,11 +7,14 @@ export const PAY_TYPES = ["pay", "paid"];
 
 /** Canonical payment type. Missing -> "receive" (existing default); unknown -> 400. */
 export function normalizePaymentType(type?: string | null): "receive" | "pay" {
-  if (type === undefined || type === null || String(type).trim() === "") return "receive";
+  if (type === undefined || type === null || String(type).trim() === "")
+    return "receive";
   const t = String(type).trim().toLowerCase();
   if (RECEIVE_TYPES.includes(t)) return "receive";
   if (PAY_TYPES.includes(t)) return "pay";
-  throw new BadRequestException(`Invalid payment type '${type}'. Allowed: receive, pay`);
+  throw new BadRequestException(
+    `Invalid payment type '${type}'. Allowed: receive, pay`,
+  );
 }
 
 const METHOD_ALIASES: Record<string, string> = {
@@ -37,11 +40,16 @@ const METHOD_ALIASES: Record<string, string> = {
 
 /** Canonical payment method. Missing -> CASH; unknown -> 400. */
 export function normalizePaymentMethod(method?: string | null): string {
-  if (method === undefined || method === null || String(method).trim() === "") return "CASH";
+  if (method === undefined || method === null || String(method).trim() === "")
+    return "CASH";
   const m = METHOD_ALIASES[String(method).trim().toLowerCase()];
   if (!m) {
     throw new BadRequestException(
-      `Invalid payment method '${method}'. Allowed: ${Object.values(METHOD_ALIASES).filter((v, i, a) => a.indexOf(v) === i).join(", ")}`,
+      `Invalid payment method '${method}'. Allowed: ${Object.values(
+        METHOD_ALIASES,
+      )
+        .filter((v, i, a) => a.indexOf(v) === i)
+        .join(", ")}`,
     );
   }
   return m;

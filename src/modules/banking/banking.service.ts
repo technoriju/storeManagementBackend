@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException, BadRequestException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+} from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateBankAccountDto } from "./dto/create-bank-account.dto";
 import { UpdateBankAccountDto } from "./dto/update-bank-account.dto";
@@ -84,7 +88,8 @@ export class BankingService {
     };
 
     if (dto.accountName !== undefined) updateData.accountName = dto.accountName;
-    if (dto.accountNumber !== undefined) updateData.accountNumber = dto.accountNumber;
+    if (dto.accountNumber !== undefined)
+      updateData.accountNumber = dto.accountNumber;
     if (dto.bankName !== undefined) updateData.bankName = dto.bankName;
     if (dto.branchName !== undefined) updateData.branchName = dto.branchName;
     if (dto.ifscCode !== undefined) updateData.ifscCode = dto.ifscCode;
@@ -139,15 +144,21 @@ export class BankingService {
       where,
       orderBy: { transferDate: "desc" },
       include: {
-        fromAccount: { select: { id: true, accountName: true, accountType: true } },
-        toAccount: { select: { id: true, accountName: true, accountType: true } },
+        fromAccount: {
+          select: { id: true, accountName: true, accountType: true },
+        },
+        toAccount: {
+          select: { id: true, accountName: true, accountType: true },
+        },
       },
     });
   }
 
   async createTransfer(dto: CreateMoneyTransferDto) {
     if (dto.fromAccountId === dto.toAccountId) {
-      throw new BadRequestException("From Account and To Account cannot be the same");
+      throw new BadRequestException(
+        "From Account and To Account cannot be the same",
+      );
     }
 
     const amount = Number(dto.amount);
@@ -158,19 +169,27 @@ export class BankingService {
     const fromAcc = await this.findOneAccount(dto.fromAccountId);
     const toAcc = await this.findOneAccount(dto.toAccountId);
 
-    const transferDate = dto.transferDate ? new Date(dto.transferDate) : new Date();
+    const transferDate = dto.transferDate
+      ? new Date(dto.transferDate)
+      : new Date();
 
     return this.prisma.$transaction(async (tx) => {
       // 1. Deduct from source
       await tx.bankAccount.update({
         where: { id: fromAcc.id },
-        data: { currentBalance: { decrement: amount }, version: { increment: 1 } },
+        data: {
+          currentBalance: { decrement: amount },
+          version: { increment: 1 },
+        },
       });
 
       // 2. Add to destination
       await tx.bankAccount.update({
         where: { id: toAcc.id },
-        data: { currentBalance: { increment: amount }, version: { increment: 1 } },
+        data: {
+          currentBalance: { increment: amount },
+          version: { increment: 1 },
+        },
       });
 
       // 3. Create transfer record
@@ -185,8 +204,12 @@ export class BankingService {
           deviceId: dto.deviceId || null,
         },
         include: {
-          fromAccount: { select: { id: true, accountName: true, accountType: true } },
-          toAccount: { select: { id: true, accountName: true, accountType: true } },
+          fromAccount: {
+            select: { id: true, accountName: true, accountType: true },
+          },
+          toAccount: {
+            select: { id: true, accountName: true, accountType: true },
+          },
         },
       });
     });
@@ -207,17 +230,27 @@ export class BankingService {
       // Reverse balances
       await tx.bankAccount.update({
         where: { id: transfer.fromAccountId },
-        data: { currentBalance: { increment: amount }, version: { increment: 1 } },
+        data: {
+          currentBalance: { increment: amount },
+          version: { increment: 1 },
+        },
       });
 
       await tx.bankAccount.update({
         where: { id: transfer.toAccountId },
-        data: { currentBalance: { decrement: amount }, version: { increment: 1 } },
+        data: {
+          currentBalance: { decrement: amount },
+          version: { increment: 1 },
+        },
       });
 
       return tx.moneyTransfer.update({
         where: { id: transferId },
-        data: { deletedAt: new Date(), status: "CANCELLED", version: { increment: 1 } },
+        data: {
+          deletedAt: new Date(),
+          status: "CANCELLED",
+          version: { increment: 1 },
+        },
       });
     });
   }
@@ -247,7 +280,7 @@ export class BankingService {
         date: t.transferDate,
         type: "TRANSFER_IN",
         reference: t.reference || `TRF-${t.id}`,
-        description: `Transfer from ${t.fromAccount.accountName}${t.description ? ' - ' + t.description : ''}`,
+        description: `Transfer from ${t.fromAccount.accountName}${t.description ? " - " + t.description : ""}`,
         debit: 0,
         credit: Number(t.amount),
       });
@@ -259,14 +292,16 @@ export class BankingService {
         date: t.transferDate,
         type: "TRANSFER_OUT",
         reference: t.reference || `TRF-${t.id}`,
-        description: `Transfer to ${t.toAccount.accountName}${t.description ? ' - ' + t.description : ''}`,
+        description: `Transfer to ${t.toAccount.accountName}${t.description ? " - " + t.description : ""}`,
         debit: Number(t.amount),
         credit: 0,
       });
     }
 
     // Sort chronologically
-    rows.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+    rows.sort(
+      (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
+    );
 
     let runningBalance = Number(account.openingBalance);
     let totalDebit = 0;

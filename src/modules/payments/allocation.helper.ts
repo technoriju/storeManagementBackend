@@ -54,9 +54,17 @@ export async function applyAdvance(
     if (free <= 0) continue;
     const alloc = Math.min(free, left);
     if (isSale) {
-      await tx.salePayment.create({ data: { saleId: documentId, paymentId: p.id, allocatedAmount: alloc } });
+      await tx.salePayment.create({
+        data: { saleId: documentId, paymentId: p.id, allocatedAmount: alloc },
+      });
     } else {
-      await tx.purchasePayment.create({ data: { purchaseId: documentId, paymentId: p.id, allocatedAmount: alloc } });
+      await tx.purchasePayment.create({
+        data: {
+          purchaseId: documentId,
+          paymentId: p.id,
+          allocatedAmount: alloc,
+        },
+      });
     }
     left = Number((left - alloc).toFixed(2));
   }

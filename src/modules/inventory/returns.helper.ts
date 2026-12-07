@@ -1,5 +1,9 @@
 import { BadRequestException, NotFoundException } from "@nestjs/common";
-import { lineBaseQuantity, resolveLineUnit, round4 } from "./stock-ledger.helper";
+import {
+  lineBaseQuantity,
+  resolveLineUnit,
+  round4,
+} from "./stock-ledger.helper";
 
 const EPS = 0.0001;
 
@@ -22,7 +26,8 @@ export async function resolveReturnLines(
     totalAmount: number;
   },
 ): Promise<any[]> {
-  const { label, originalLines, previousReturnLines, items, totalAmount } = params;
+  const { label, originalLines, previousReturnLines, items, totalAmount } =
+    params;
 
   const origBase = new Map<string, number>();
   const origValue = new Map<string, number>();
@@ -43,17 +48,31 @@ export async function resolveReturnLines(
 
   for (const item of items) {
     const qty = Number(item.quantity);
-    if (!(qty > 0)) throw new BadRequestException("Return quantity must be greater than zero");
+    if (!(qty > 0))
+      throw new BadRequestException(
+        "Return quantity must be greater than zero",
+      );
     const prodId = BigInt(item.productId);
     const k = prodId.toString();
-    const candidates = originalLines.filter((l) => l.productId.toString() === k);
+    const candidates = originalLines.filter(
+      (l) => l.productId.toString() === k,
+    );
     if (candidates.length === 0) {
-      throw new BadRequestException(`Product ${item.productId} is not on the original ${label}`);
+      throw new BadRequestException(
+        `Product ${item.productId} is not on the original ${label}`,
+      );
     }
-    const product = await tx.product.findUnique({ where: { id: prodId }, include: { productUnits: true } });
-    if (!product) throw new NotFoundException(`Product ${item.productId} not found`);
+    const product = await tx.product.findUnique({
+      where: { id: prodId },
+      include: { productUnits: true },
+    });
+    if (!product)
+      throw new NotFoundException(`Product ${item.productId} not found`);
 
-    const sameUnit = candidates.find((l) => !item.unitType || !l.unitType || l.unitType === item.unitType) || null;
+    const sameUnit =
+      candidates.find(
+        (l) => !item.unitType || !l.unitType || l.unitType === item.unitType,
+      ) || null;
     let factor: number;
     let productUnitId: bigint | null;
     let unitId: number;
@@ -76,7 +95,9 @@ export async function resolveReturnLines(
     const maxValue = baseQuantity * valuePerBase;
     const lineTotal = Number(item.total || 0);
     if (lineTotal < 0 || Number(item.unitPrice || 0) < 0) {
-      throw new BadRequestException(`Return line for product ${k}: amounts cannot be negative`);
+      throw new BadRequestException(
+        `Return line for product ${k}: amounts cannot be negative`,
+      );
     }
     if (lineTotal > maxValue + 0.05) {
       throw new BadRequestException(
@@ -85,7 +106,13 @@ export async function resolveReturnLines(
     }
     linesTotal += lineTotal;
 
-    resolved.push({ ...item, productId: prodId, productUnitId, unitId, baseQuantity });
+    resolved.push({
+      ...item,
+      productId: prodId,
+      productUnitId,
+      unitId,
+      baseQuantity,
+    });
   }
 
   for (const [k, req] of requested) {
@@ -106,10 +133,14 @@ export async function resolveReturnLines(
 }
 
 /** Return numbers that cannot collide like the old `SRT-<last 6 digits of ms>` (audit RET-03). */
-export function generateReturnNumber(prefix: string, now: Date = new Date()): string {
+export function generateReturnNumber(
+  prefix: string,
+  now: Date = new Date(),
+): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   const stamp = `${String(now.getFullYear()).slice(-2)}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
   let rand = "";
-  for (let i = 0; i < 4; i++) rand += Math.floor(Math.random() * 36).toString(36);
+  for (let i = 0; i < 4; i++)
+    rand += Math.floor(Math.random() * 36).toString(36);
   return `${prefix}-${stamp}-${rand.toUpperCase()}`;
 }

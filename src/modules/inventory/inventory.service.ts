@@ -88,7 +88,9 @@ export class InventoryService {
       orderBy: { name: "asc" },
     });
 
-    const targetWarehouseId = query.warehouseId ? Number(query.warehouseId) : undefined;
+    const targetWarehouseId = query.warehouseId
+      ? Number(query.warehouseId)
+      : undefined;
 
     let items = products.map((p) => {
       let filteredBalances = p.stockBalances || [];
@@ -158,7 +160,8 @@ export class InventoryService {
         items.reduce((sum, item) => sum + item.stockValue, 0).toFixed(2),
       ),
       lowStockCount: items.filter((item) => item.status === "LOW_STOCK").length,
-      outOfStockCount: items.filter((item) => item.status === "OUT_OF_STOCK").length,
+      outOfStockCount: items.filter((item) => item.status === "OUT_OF_STOCK")
+        .length,
       inStockCount: items.filter((item) => item.status === "IN_STOCK").length,
     };
 
@@ -187,10 +190,19 @@ export class InventoryService {
   }
 
   /** Warehouse for a manual movement: a sent id must exist (audit STK-04/SAL-05). */
-  private async resolveAdjustWarehouse(warehouseId?: string | number): Promise<number> {
-    if (warehouseId !== undefined && warehouseId !== null && String(warehouseId) !== "") {
-      const wh = await this.prisma.warehouse.findUnique({ where: { id: Number(warehouseId) } });
-      if (!wh || (wh as any).deletedAt) throw new BadRequestException(`Warehouse ${warehouseId} not found`);
+  private async resolveAdjustWarehouse(
+    warehouseId?: string | number,
+  ): Promise<number> {
+    if (
+      warehouseId !== undefined &&
+      warehouseId !== null &&
+      String(warehouseId) !== ""
+    ) {
+      const wh = await this.prisma.warehouse.findUnique({
+        where: { id: Number(warehouseId) },
+      });
+      if (!wh || (wh as any).deletedAt)
+        throw new BadRequestException(`Warehouse ${warehouseId} not found`);
       return wh.id;
     }
     return this.getOrCreateDefaultWarehouse();
@@ -215,12 +227,19 @@ export class InventoryService {
     }
 
     return await this.prisma.$transaction(async (tx) => {
-      const existingBalance = await tx.stockBalance.findFirst({ where: { productId, warehouseId } });
+      const existingBalance = await tx.stockBalance.findFirst({
+        where: { productId, warehouseId },
+      });
       const prevQty = existingBalance ? Number(existingBalance.quantity) : 0;
 
       // Average cost first (needs the quantity on hand before the stock-in)
       if (dto.unitCost !== undefined && Number(dto.unitCost) > 0) {
-        await updateAverageCost(tx, productId, qtyToAdd, qtyToAdd * Number(dto.unitCost));
+        await updateAverageCost(
+          tx,
+          productId,
+          qtyToAdd,
+          qtyToAdd * Number(dto.unitCost),
+        );
       }
 
       // Atomic increment - no read-modify-write (audit STK-02)
@@ -246,7 +265,9 @@ export class InventoryService {
       await tx.product.update({
         where: { id: productId },
         data: {
-          ...(dto.unitCost !== undefined && Number(dto.unitCost) > 0 ? { purchasePrice: Number(dto.unitCost) } : {}),
+          ...(dto.unitCost !== undefined && Number(dto.unitCost) > 0
+            ? { purchasePrice: Number(dto.unitCost) }
+            : {}),
           version: { increment: 1 },
           updatedAt: new Date(),
         },
@@ -285,9 +306,13 @@ export class InventoryService {
     }
 
     // Idempotency (audit STK-01): a retried adjustment with the same key is applied only once
-    const clientRequestId = dto.clientRequestId ? String(dto.clientRequestId).trim() : null;
+    const clientRequestId = dto.clientRequestId
+      ? String(dto.clientRequestId).trim()
+      : null;
     const duplicateResult = async () => {
-      const prior = await this.prisma.stockTransaction.findUnique({ where: { clientRequestId: clientRequestId! } });
+      const prior = await this.prisma.stockTransaction.findUnique({
+        where: { clientRequestId: clientRequestId! },
+      });
       if (!prior) return null;
       return {
         success: true,
@@ -309,84 +334,92 @@ export class InventoryService {
     }
 
     try {
-    return await this.prisma.$transaction(async (tx) => {
-      // A recount (SET) must not race with sales: lock the balance row first (audit STK-02)
-      if (dto.adjustmentType === StockAdjustmentType.SET && typeof (tx as any).$queryRaw === "function") {
-        await (tx as any).$queryRaw`SELECT id FROM StockBalance WHERE productId = ${productId} AND warehouseId = ${warehouseId} FOR UPDATE`;
-      }
-      const existingBalance = await tx.stockBalance.findFirst({ where: { productId, warehouseId } });
-      const currentQty = existingBalance ? Number(existingBalance.quantity) : 0;
-
-      let delta = 0;
-      if (dto.adjustmentType === StockAdjustmentType.ADD) {
-        delta = inputQty;
-      } else if (dto.adjustmentType === StockAdjustmentType.SUBTRACT) {
-        // No silent clamp to zero: removing more than is on hand is an error (audit STK-03)
-        if (inputQty > currentQty + 0.00001) {
-          throw new BadRequestException(
-            `Cannot subtract ${inputQty}: only ${currentQty} in stock. Use a recount (SET) if the count is wrong.`,
-          );
+      return await this.prisma.$transaction(async (tx) => {
+        // A recount (SET) must not race with sales: lock the balance row first (audit STK-02)
+        if (
+          dto.adjustmentType === StockAdjustmentType.SET &&
+          typeof (tx as any).$queryRaw === "function"
+        ) {
+          await (tx as any)
+            .$queryRaw`SELECT id FROM StockBalance WHERE productId = ${productId} AND warehouseId = ${warehouseId} FOR UPDATE`;
         }
-        delta = -inputQty;
-      } else if (dto.adjustmentType === StockAdjustmentType.SET) {
-        delta = inputQty - currentQty;
-      }
-      delta = Number(delta.toFixed(4));
+        const existingBalance = await tx.stockBalance.findFirst({
+          where: { productId, warehouseId },
+        });
+        const currentQty = existingBalance
+          ? Number(existingBalance.quantity)
+          : 0;
 
-      await applyStockDelta(tx, {
-        productId,
-        warehouseId,
-        delta,
-        strict: dto.adjustmentType === StockAdjustmentType.SUBTRACT,
-      });
+        let delta = 0;
+        if (dto.adjustmentType === StockAdjustmentType.ADD) {
+          delta = inputQty;
+        } else if (dto.adjustmentType === StockAdjustmentType.SUBTRACT) {
+          // No silent clamp to zero: removing more than is on hand is an error (audit STK-03)
+          if (inputQty > currentQty + 0.00001) {
+            throw new BadRequestException(
+              `Cannot subtract ${inputQty}: only ${currentQty} in stock. Use a recount (SET) if the count is wrong.`,
+            );
+          }
+          delta = -inputQty;
+        } else if (dto.adjustmentType === StockAdjustmentType.SET) {
+          delta = inputQty - currentQty;
+        }
+        delta = Number(delta.toFixed(4));
 
-      const txType =
-        dto.adjustmentType === StockAdjustmentType.SUBTRACT
-          ? "ADJUSTMENT_SUB"
-          : dto.adjustmentType === StockAdjustmentType.ADD
-          ? "ADJUSTMENT_ADD"
-          : "ADJUSTMENT_SET";
-
-      const refId = dto.reason || `ADJ-${Date.now()}`;
-
-      const stockTx = await tx.stockTransaction.create({
-        data: {
+        await applyStockDelta(tx, {
           productId,
           warehouseId,
-          transactionType: txType,
+          delta,
+          strict: dto.adjustmentType === StockAdjustmentType.SUBTRACT,
+        });
+
+        const txType =
+          dto.adjustmentType === StockAdjustmentType.SUBTRACT
+            ? "ADJUSTMENT_SUB"
+            : dto.adjustmentType === StockAdjustmentType.ADD
+              ? "ADJUSTMENT_ADD"
+              : "ADJUSTMENT_SET";
+
+        const refId = dto.reason || `ADJ-${Date.now()}`;
+
+        const stockTx = await tx.stockTransaction.create({
+          data: {
+            productId,
+            warehouseId,
+            transactionType: txType,
+            referenceId: refId,
+            clientRequestId,
+            userId: userId ?? null,
+            reason: dto.reason || null,
+            notes: dto.notes || null,
+            unitId: product.baseUnitId,
+            unitQuantity: Math.abs(delta),
+            baseQuantity: delta,
+            status: "ACTIVE",
+          },
+        });
+
+        await tx.product.update({
+          where: { id: productId },
+          data: {
+            version: { increment: 1 },
+            updatedAt: new Date(),
+          },
+        });
+
+        return {
+          success: true,
+          productId: product.id.toString(),
+          productName: product.name,
+          warehouseId,
+          adjustmentType: dto.adjustmentType,
+          previousStock: currentQty,
+          delta,
+          newStock: Number((currentQty + delta).toFixed(4)),
+          transactionId: stockTx.id.toString(),
           referenceId: refId,
-          clientRequestId,
-          userId: userId ?? null,
-          reason: dto.reason || null,
-          notes: dto.notes || null,
-          unitId: product.baseUnitId,
-          unitQuantity: Math.abs(delta),
-          baseQuantity: delta,
-          status: "ACTIVE",
-        },
+        };
       });
-
-      await tx.product.update({
-        where: { id: productId },
-        data: {
-          version: { increment: 1 },
-          updatedAt: new Date(),
-        },
-      });
-
-      return {
-        success: true,
-        productId: product.id.toString(),
-        productName: product.name,
-        warehouseId,
-        adjustmentType: dto.adjustmentType,
-        previousStock: currentQty,
-        delta,
-        newStock: Number((currentQty + delta).toFixed(4)),
-        transactionId: stockTx.id.toString(),
-        referenceId: refId,
-      };
-    });
     } catch (err: any) {
       if (clientRequestId && err?.code === "P2002") {
         const dup = await duplicateResult();
@@ -406,7 +439,11 @@ export class InventoryService {
       status: "ACTIVE",
     };
 
-    if (query.productId !== undefined && query.productId !== null && query.productId !== "") {
+    if (
+      query.productId !== undefined &&
+      query.productId !== null &&
+      query.productId !== ""
+    ) {
       try {
         whereClause.productId = BigInt(query.productId);
       } catch {

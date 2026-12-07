@@ -9,7 +9,12 @@ import {
   UseGuards,
   ParseIntPipe,
 } from "@nestjs/common";
-import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from "@nestjs/swagger";
+import {
+  ApiTags,
+  ApiOperation,
+  ApiBearerAuth,
+  ApiQuery,
+} from "@nestjs/swagger";
 import { AttendanceService } from "./attendance.service";
 import { LogAttendanceDto } from "./dto/log-attendance.dto";
 import { JwtAuthGuard } from "../../auth/guards/jwt-auth.guard";
@@ -35,7 +40,7 @@ export class AttendanceController {
   findAll(
     @Query("date") date?: string,
     @Query("employeeId") employeeId?: string,
-    @Query("status") status?: string
+    @Query("status") status?: string,
   ) {
     return this.service.findAll({
       date,

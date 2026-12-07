@@ -12,7 +12,10 @@ import { IntegrityService } from "./integrity.service";
 export class IntegrityController {
   constructor(private readonly integrity: IntegrityService) {}
 
-  @ApiOperation({ summary: "Read-only check: stock balances vs stock transactions, customer balances vs ledger" })
+  @ApiOperation({
+    summary:
+      "Read-only check: stock balances vs stock transactions, customer balances vs ledger",
+  })
   @Permissions("reports:financial")
   @Get("integrity")
   check() {

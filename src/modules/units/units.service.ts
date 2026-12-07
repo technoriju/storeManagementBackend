@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException, ConflictException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+} from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateUnitDto } from "./dto/create-unit.dto";
 import { UpdateUnitDto } from "./dto/update-unit.dto";
@@ -23,7 +27,7 @@ export class UnitsService {
   async findAll() {
     return this.prisma.unit.findMany({
       where: { deletedAt: null },
-      orderBy: { id: 'desc' },
+      orderBy: { id: "desc" },
     });
   }
 

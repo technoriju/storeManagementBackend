@@ -46,7 +46,10 @@ export class AuthService {
 
   async login(user: any, deviceId?: string) {
     const payload = { sub: user.id, username: user.username };
-    const permissions = user.role?.permissions?.map((p: any) => p.permission?.action || p.action || p) || [];
+    const permissions =
+      user.role?.permissions?.map(
+        (p: any) => p.permission?.action || p.action || p,
+      ) || [];
     if (user.role?.name === "Super Admin" && !permissions.includes("*")) {
       permissions.push("*");
     }
@@ -209,7 +212,7 @@ export class AuthService {
 
   async getPermissions() {
     return this.prisma.permission.findMany({
-      select: { id: true, action: true, description: true }
+      select: { id: true, action: true, description: true },
     });
   }
 }

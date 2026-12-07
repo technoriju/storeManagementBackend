@@ -53,7 +53,10 @@ async function bootstrap() {
   app.useGlobalFilters(new AllExceptionsFilter());
 
   // Global transform interceptor
-  app.useGlobalInterceptors(new RequestContextInterceptor(), new TransformInterceptor());
+  app.useGlobalInterceptors(
+    new RequestContextInterceptor(),
+    new TransformInterceptor(),
+  );
 
   // CORS (audit SEC-05): CORS_ORIGINS = comma-separated list of allowed web origins.
   // Native mobile apps send no Origin header and are not affected.
@@ -66,7 +69,9 @@ async function bootstrap() {
   } else if (process.env.NODE_ENV === "production") {
     // No browser origin is allowed until CORS_ORIGINS is configured
     app.enableCors({ origin: false });
-    console.warn("CORS_ORIGINS is not set: browser requests from other origins are blocked");
+    console.warn(
+      "CORS_ORIGINS is not set: browser requests from other origins are blocked",
+    );
   } else {
     app.enableCors();
   }

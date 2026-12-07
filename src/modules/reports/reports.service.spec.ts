@@ -238,7 +238,11 @@ describe("ReportsService", () => {
     },
     saleItem: {
       findMany: jest.fn().mockResolvedValue([
-        { quantity: 2, unitPrice: 500, product: { prices: [{ priceType: "PURCHASE", price: 300 }] } },
+        {
+          quantity: 2,
+          unitPrice: 500,
+          product: { prices: [{ priceType: "PURCHASE", price: 300 }] },
+        },
       ]),
       groupBy: jest.fn().mockResolvedValue([
         {

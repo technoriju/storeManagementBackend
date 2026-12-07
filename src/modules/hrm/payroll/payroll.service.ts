@@ -18,7 +18,10 @@ export class PayrollService {
     const basicSalary = Number(dto.basicSalary || emp.salary || 0);
     const allowances = Number(dto.allowances || 0);
     const deductions = Number(dto.deductions || 0);
-    const netSalary = dto.netSalary !== undefined ? Number(dto.netSalary) : Math.max(0, basicSalary + allowances - deductions);
+    const netSalary =
+      dto.netSalary !== undefined
+        ? Number(dto.netSalary)
+        : Math.max(0, basicSalary + allowances - deductions);
 
     return this.prisma.payroll.create({
       data: {
@@ -42,7 +45,12 @@ export class PayrollService {
     });
   }
 
-  async findAll(params?: { month?: string; year?: number; status?: string; employeeId?: number }) {
+  async findAll(params?: {
+    month?: string;
+    year?: number;
+    status?: string;
+    employeeId?: number;
+  }) {
     const where: any = { deletedAt: null };
     if (params?.month) where.month = params.month;
     if (params?.year) where.year = params.year;

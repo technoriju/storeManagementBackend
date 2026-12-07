@@ -58,14 +58,17 @@ describe("ProductsService - Delete and Update", () => {
       };
 
       mockPrisma.product.findFirst.mockResolvedValue(existingProduct);
-      mockTx.product.update.mockResolvedValue({ ...existingProduct, deletedAt: new Date() });
+      mockTx.product.update.mockResolvedValue({
+        ...existingProduct,
+        deletedAt: new Date(),
+      });
 
       await service.remove(prodId);
 
       expect(mockPrisma.product.findFirst).toHaveBeenCalledWith(
         expect.objectContaining({
           where: { id: prodId, deletedAt: null },
-        })
+        }),
       );
 
       // Verify stock balances soft-deleted

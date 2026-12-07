@@ -79,7 +79,9 @@ export class InventoryController {
 export class StockDirectController {
   constructor(private readonly inventoryService: InventoryService) {}
 
-  @ApiOperation({ summary: "Get stock transactions alias (/api/v1/transactions)" })
+  @ApiOperation({
+    summary: "Get stock transactions alias (/api/v1/transactions)",
+  })
   @Get("transactions")
   getDirectTransactions(
     @Query("productId") productId?: string,

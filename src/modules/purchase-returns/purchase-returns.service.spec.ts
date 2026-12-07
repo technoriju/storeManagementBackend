@@ -25,9 +25,17 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     purchaseItem: {
-      findMany: jest.fn().mockResolvedValue([
-        { productId: 10n, productUnitId: 1n, quantity: 10, total: 1000, productUnit: { id: 1n, unitId: 1, conversionFactor: 1 } },
-      ]),
+      findMany: jest
+        .fn()
+        .mockResolvedValue([
+          {
+            productId: 10n,
+            productUnitId: 1n,
+            quantity: 10,
+            total: 1000,
+            productUnit: { id: 1n, unitId: 1, conversionFactor: 1 },
+          },
+        ]),
     },
     purchaseReturnItem: {
       findMany: jest.fn().mockResolvedValue([]),
@@ -97,7 +105,11 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
         baseUnitId: 1,
         productUnits: [{ id: 1n, unitId: 1, conversionFactor: 1 }],
       });
-      mockTx.productUnit.findUnique.mockResolvedValue({ id: 1n, unitId: 1, conversionFactor: 1 });
+      mockTx.productUnit.findUnique.mockResolvedValue({
+        id: 1n,
+        unitId: 1,
+        conversionFactor: 1,
+      });
 
       const createdReturn = {
         id: 501n,
@@ -194,7 +206,7 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
           purchaseId: "999",
           returnDate: new Date().toISOString(),
           items: [],
-        } as any)
+        } as any),
       ).rejects.toThrow(NotFoundException);
     });
   });
@@ -228,9 +240,16 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       };
 
       mockPrisma.purchaseReturn.findFirst.mockResolvedValue(existingReturn);
-      mockTx.productUnit.findUnique.mockResolvedValue({ id: 1n, unitId: 1, conversionFactor: 1 });
+      mockTx.productUnit.findUnique.mockResolvedValue({
+        id: 1n,
+        unitId: 1,
+        conversionFactor: 1,
+      });
 
-      mockTx.purchaseReturn.update.mockResolvedValue({ ...existingReturn, deletedAt: new Date() });
+      mockTx.purchaseReturn.update.mockResolvedValue({
+        ...existingReturn,
+        deletedAt: new Date(),
+      });
       mockTx.stockBalance.findUnique.mockResolvedValue({
         id: 50n,
         productId: 10n,

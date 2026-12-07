@@ -1,5 +1,11 @@
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
-import { IsArray, IsEnum, IsNumber, IsOptional, IsString } from "class-validator";
+import {
+  IsArray,
+  IsEnum,
+  IsNumber,
+  IsOptional,
+  IsString,
+} from "class-validator";
 
 export enum BarcodeSymbologyEnum {
   CODE128 = "CODE128",
@@ -26,24 +32,35 @@ export class BarcodeItemOverrideDto {
 }
 
 export class GenerateBarcodePayloadDto {
-  @ApiPropertyOptional({ description: "Array of product IDs to retrieve barcode data for" })
+  @ApiPropertyOptional({
+    description: "Array of product IDs to retrieve barcode data for",
+  })
   @IsOptional()
   @IsArray()
   productIds?: number[];
 
-  @ApiPropertyOptional({ description: "Optional overrides for quantities or barcodes", type: [BarcodeItemOverrideDto] })
+  @ApiPropertyOptional({
+    description: "Optional overrides for quantities or barcodes",
+    type: [BarcodeItemOverrideDto],
+  })
   @IsOptional()
   @IsArray()
   items?: BarcodeItemOverrideDto[];
 
-  @ApiPropertyOptional({ enum: BarcodeSymbologyEnum, default: BarcodeSymbologyEnum.CODE128 })
+  @ApiPropertyOptional({
+    enum: BarcodeSymbologyEnum,
+    default: BarcodeSymbologyEnum.CODE128,
+  })
   @IsOptional()
   @IsEnum(BarcodeSymbologyEnum)
   symbology?: BarcodeSymbologyEnum;
 }
 
 export class GenerateUniqueBarcodeDto {
-  @ApiPropertyOptional({ description: "Barcode format to generate (e.g. EAN13 or CODE128)", default: "CODE128" })
+  @ApiPropertyOptional({
+    description: "Barcode format to generate (e.g. EAN13 or CODE128)",
+    default: "CODE128",
+  })
   @IsOptional()
   @IsString()
   format?: string;

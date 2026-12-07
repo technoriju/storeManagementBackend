@@ -24,7 +24,10 @@ export class CustomersController {
   constructor(private readonly service: CustomersService) {}
 
   @ApiOperation({ summary: "Sync customers (create/update)" })
-  @ApiOperation({ summary: "Recalculate every customer balance from the ledger and list the changes" })
+  @ApiOperation({
+    summary:
+      "Recalculate every customer balance from the ledger and list the changes",
+  })
   @Post("recalculate-balances")
   @Permissions("customers:manage")
   recalculateBalances() {

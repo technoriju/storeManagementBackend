@@ -12,16 +12,26 @@ import { BadRequestException, ConflictException, Logger } from "@nestjs/common";
 
 /** A document moves stock only while it is in a "stocked" status. */
 export function isStockedStatus(status?: string | null): boolean {
-  const s = String(status ?? "COMPLETED").trim().toUpperCase();
+  const s = String(status ?? "COMPLETED")
+    .trim()
+    .toUpperCase();
   return s === "COMPLETED" || s === "RECEIVED";
 }
 
 export function isCancelledStatus(status?: string | null): boolean {
-  return String(status ?? "").trim().toUpperCase() === "CANCELLED";
+  return (
+    String(status ?? "")
+      .trim()
+      .toUpperCase() === "CANCELLED"
+  );
 }
 
 export function strictStockEnabled(): boolean {
-  return String(process.env.STRICT_STOCK ?? "").trim().toLowerCase() === "true";
+  return (
+    String(process.env.STRICT_STOCK ?? "")
+      .trim()
+      .toLowerCase() === "true"
+  );
 }
 
 export function round4(n: number): number {
@@ -37,7 +47,10 @@ export interface StockDeltaInput {
   strict?: boolean;
 }
 
-export async function applyStockDelta(tx: any, input: StockDeltaInput): Promise<void> {
+export async function applyStockDelta(
+  tx: any,
+  input: StockDeltaInput,
+): Promise<void> {
   const { productId, warehouseId } = input;
   const delta = round4(input.delta);
   if (!delta) return;
@@ -63,7 +76,9 @@ export async function applyStockDelta(tx: any, input: StockDeltaInput): Promise<
   }
 
   try {
-    await tx.stockBalance.create({ data: { productId, warehouseId, quantity: delta } });
+    await tx.stockBalance.create({
+      data: { productId, warehouseId, quantity: delta },
+    });
   } catch (err: any) {
     // Another request created the row between our update and create: retry the atomic update once.
     if (err?.code === "P2002") {
@@ -80,9 +95,15 @@ export async function applyStockDelta(tx: any, input: StockDeltaInput): Promise<
 const stockLogger = new Logger("StockLedger");
 
 /** Non-strict mode allows overselling; make every oversell visible in the logs (audit SAL-09). */
-async function warnIfNegative(tx: any, productId: bigint, warehouseId: number): Promise<void> {
+async function warnIfNegative(
+  tx: any,
+  productId: bigint,
+  warehouseId: number,
+): Promise<void> {
   try {
-    const bal = await tx.stockBalance.findFirst?.({ where: { productId, warehouseId } });
+    const bal = await tx.stockBalance.findFirst?.({
+      where: { productId, warehouseId },
+    });
     if (bal && Number(bal.quantity) < 0) {
       stockLogger.warn(
         `Oversell: product ${productId.toString()} in warehouse ${warehouseId} is now ${Number(bal.quantity)} (STRICT_STOCK is off)`,
@@ -94,10 +115,14 @@ async function warnIfNegative(tx: any, productId: bigint, warehouseId: number): 
 }
 
 /** Resolve the warehouse for a document; never silently picks a hard-coded id. */
-export async function resolveWarehouseId(tx: any, preferred?: number | null): Promise<number | null> {
+export async function resolveWarehouseId(
+  tx: any,
+  preferred?: number | null,
+): Promise<number | null> {
   if (preferred) return preferred;
   const wh =
-    (await tx.warehouse.findFirst({ where: { deletedAt: null } })) || (await tx.warehouse.findFirst());
+    (await tx.warehouse.findFirst({ where: { deletedAt: null } })) ||
+    (await tx.warehouse.findFirst());
   return wh ? wh.id : null;
 }
 
@@ -131,13 +156,21 @@ export function productConversionRate(product: any): number {
  */
 export function resolveLineUnit(product: any, item: any): ResolvedLineUnit {
   const cr = productConversionRate(product);
-  const units: any[] = (product?.productUnits || []).filter((u: any) => !u.deletedAt);
+  const units: any[] = (product?.productUnits || []).filter(
+    (u: any) => !u.deletedAt,
+  );
   const baseUnitId: number = product?.baseUnitId ?? 1;
   const subUnitId: number | null =
-    product?.subUnitId && product.subUnitId !== baseUnitId ? product.subUnitId : null;
+    product?.subUnitId && product.subUnitId !== baseUnitId
+      ? product.subUnitId
+      : null;
 
   let pu: any = null;
-  if (item?.productUnitId !== undefined && item?.productUnitId !== null && item?.productUnitId !== "") {
+  if (
+    item?.productUnitId !== undefined &&
+    item?.productUnitId !== null &&
+    item?.productUnitId !== ""
+  ) {
     const wanted = String(item.productUnitId);
     pu = units.find((u) => String(u.id) === wanted) || null;
     if (!pu) {
@@ -158,16 +191,20 @@ export function resolveLineUnit(product: any, item: any): ResolvedLineUnit {
 
   const factor = unitType === "base" ? cr : 1;
   if (!pu) {
-    const targetUnitId = unitType === "sub" ? subUnitId ?? baseUnitId : baseUnitId;
+    const targetUnitId =
+      unitType === "sub" ? (subUnitId ?? baseUnitId) : baseUnitId;
     pu = units.find((u) => u.unitId === targetUnitId) || null;
   }
 
   const qty = Number(item?.quantity);
-  if (!(qty > 0)) throw new BadRequestException("Item quantity must be greater than zero");
+  if (!(qty > 0))
+    throw new BadRequestException("Item quantity must be greater than zero");
 
   return {
     productUnitId: pu ? BigInt(pu.id) : null,
-    unitId: pu?.unitId ?? (unitType === "sub" ? subUnitId ?? baseUnitId : baseUnitId),
+    unitId:
+      pu?.unitId ??
+      (unitType === "sub" ? (subUnitId ?? baseUnitId) : baseUnitId),
     unitType,
     conversionRate: cr,
     factor,
@@ -177,8 +214,11 @@ export function resolveLineUnit(product: any, item: any): ResolvedLineUnit {
 
 /** Stock quantity a stored line moved. New rows store it; legacy rows used the ProductUnit factor. */
 export function lineBaseQuantity(item: any): number {
-  if (item?.baseQuantity !== undefined && item?.baseQuantity !== null) return Number(item.baseQuantity);
-  const f = item?.productUnit?.conversionFactor ? Number(item.productUnit.conversionFactor) : 1;
+  if (item?.baseQuantity !== undefined && item?.baseQuantity !== null)
+    return Number(item.baseQuantity);
+  const f = item?.productUnit?.conversionFactor
+    ? Number(item.productUnit.conversionFactor)
+    : 1;
   return round4(Number(item?.quantity || 0) * f);
 }
 
@@ -187,7 +227,14 @@ export function lineBaseQuantity(item: any): number {
 // ---------------------------------------------------------------------------
 
 const SALE_STATUSES = ["Completed", "Pending", "Ordered", "Draft", "Cancelled"];
-const PURCHASE_STATUSES = ["Received", "Completed", "Pending", "Ordered", "Draft", "Cancelled"];
+const PURCHASE_STATUSES = [
+  "Received",
+  "Completed",
+  "Pending",
+  "Ordered",
+  "Draft",
+  "Cancelled",
+];
 
 /** Canonical status (title case as stored today). Unknown values are rejected. */
 export function normalizeStatus(
@@ -201,22 +248,42 @@ export function normalizeStatus(
   const s = String(status).trim().toLowerCase();
   const match = allowed.find((a) => a.toLowerCase() === s);
   if (!match) {
-    throw new BadRequestException(`Invalid ${kind} status '${status}'. Allowed: ${allowed.join(", ")}`);
+    throw new BadRequestException(
+      `Invalid ${kind} status '${status}'. Allowed: ${allowed.join(", ")}`,
+    );
   }
   return match;
 }
 
 /** Prisma filter for documents that count as posted (moved stock / count in ledgers and reports). */
-export const POSTED_STATUS_VALUES = ["Completed", "COMPLETED", "completed", "Received", "RECEIVED", "received"];
+export const POSTED_STATUS_VALUES = [
+  "Completed",
+  "COMPLETED",
+  "completed",
+  "Received",
+  "RECEIVED",
+  "received",
+];
 
 /**
  * Warehouse for a new document (audit SAL-05): an id that was sent must exist and be active;
  * when none was sent the first active warehouse is used (null if none exists).
  */
-export async function requireWarehouseId(tx: any, requested?: number | string | null): Promise<number | null> {
-  if (requested !== undefined && requested !== null && requested !== "" && Number(requested) > 0) {
-    const wh = await tx.warehouse.findUnique({ where: { id: Number(requested) } });
-    if (!wh || wh.deletedAt) throw new BadRequestException(`Warehouse ${requested} not found`);
+export async function requireWarehouseId(
+  tx: any,
+  requested?: number | string | null,
+): Promise<number | null> {
+  if (
+    requested !== undefined &&
+    requested !== null &&
+    requested !== "" &&
+    Number(requested) > 0
+  ) {
+    const wh = await tx.warehouse.findUnique({
+      where: { id: Number(requested) },
+    });
+    if (!wh || wh.deletedAt)
+      throw new BadRequestException(`Warehouse ${requested} not found`);
     return wh.id;
   }
   const def = await tx.warehouse.findFirst({ where: { deletedAt: null } });
@@ -224,13 +291,29 @@ export async function requireWarehouseId(tx: any, requested?: number | string | 
 }
 
 /** Attach `productUnit` to rows that only carry productUnitId (return items have no relation). */
-export async function attachProductUnits<T extends { productUnitId?: bigint | null }>(tx: any, rows: T[]): Promise<Array<T & { productUnit: any }>> {
-  const ids = Array.from(new Set(rows.filter((r) => r.productUnitId).map((r) => String(r.productUnitId))));
-  const pus = ids.length && tx.productUnit?.findMany
-    ? await tx.productUnit.findMany({ where: { id: { in: ids.map((i) => BigInt(i)) } } })
-    : [];
-  const byId = new Map<string, any>((pus as any[]).map((p) => [String(p.id), p]));
-  return rows.map((r) => ({ ...r, productUnit: r.productUnitId ? byId.get(String(r.productUnitId)) ?? null : null }));
+export async function attachProductUnits<
+  T extends { productUnitId?: bigint | null },
+>(tx: any, rows: T[]): Promise<Array<T & { productUnit: any }>> {
+  const ids = Array.from(
+    new Set(
+      rows.filter((r) => r.productUnitId).map((r) => String(r.productUnitId)),
+    ),
+  );
+  const pus =
+    ids.length && tx.productUnit?.findMany
+      ? await tx.productUnit.findMany({
+          where: { id: { in: ids.map((i) => BigInt(i)) } },
+        })
+      : [];
+  const byId = new Map<string, any>(
+    (pus as any[]).map((p) => [String(p.id), p]),
+  );
+  return rows.map((r) => ({
+    ...r,
+    productUnit: r.productUnitId
+      ? (byId.get(String(r.productUnitId)) ?? null)
+      : null,
+  }));
 }
 
 /**
@@ -238,13 +321,38 @@ export async function attachProductUnits<T extends { productUnitId?: bigint | nu
  * lineNetCost = line total excluding tax (what the goods cost), baseQty = stock units received.
  * Negative on-hand stock is treated as zero so an oversold product does not distort the average.
  */
-export async function updateAverageCost(tx: any, productId: bigint, baseQty: number, lineNetCost: number): Promise<void> {
+export async function updateAverageCost(
+  tx: any,
+  productId: bigint,
+  baseQty: number,
+  lineNetCost: number,
+): Promise<void> {
   if (!(baseQty > 0) || !(lineNetCost >= 0) || !tx.product?.findUnique) return;
-  const product = await tx.product.findUnique({ where: { id: productId }, select: { averageCost: true } });
-  const balances = tx.stockBalance?.findMany ? await tx.stockBalance.findMany({ where: { productId } }) : [];
-  const onHand = Math.max(0, (balances || []).reduce((s: number, b: any) => s + Number(b.quantity || 0), 0));
+  const product = await tx.product.findUnique({
+    where: { id: productId },
+    select: { averageCost: true },
+  });
+  const balances = tx.stockBalance?.findMany
+    ? await tx.stockBalance.findMany({ where: { productId } })
+    : [];
+  const onHand = Math.max(
+    0,
+    (balances || []).reduce(
+      (s: number, b: any) => s + Number(b.quantity || 0),
+      0,
+    ),
+  );
   const unitCost = lineNetCost / baseQty;
-  const oldAvg = product?.averageCost !== null && product?.averageCost !== undefined ? Number(product.averageCost) : null;
-  const newAvg = oldAvg === null || onHand === 0 ? unitCost : (onHand * oldAvg + baseQty * unitCost) / (onHand + baseQty);
-  await tx.product.update({ where: { id: productId }, data: { averageCost: Number(newAvg.toFixed(4)) } });
+  const oldAvg =
+    product?.averageCost !== null && product?.averageCost !== undefined
+      ? Number(product.averageCost)
+      : null;
+  const newAvg =
+    oldAvg === null || onHand === 0
+      ? unitCost
+      : (onHand * oldAvg + baseQty * unitCost) / (onHand + baseQty);
+  await tx.product.update({
+    where: { id: productId },
+    data: { averageCost: Number(newAvg.toFixed(4)) },
+  });
 }

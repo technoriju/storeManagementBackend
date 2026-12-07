@@ -13,7 +13,13 @@ import {
   UseGuards,
 } from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
-import { ApiTags, ApiOperation, ApiConsumes, ApiBody, ApiBearerAuth } from "@nestjs/swagger";
+import {
+  ApiTags,
+  ApiOperation,
+  ApiConsumes,
+  ApiBody,
+  ApiBearerAuth,
+} from "@nestjs/swagger";
 import { Response } from "express";
 import { ReportsService } from "./reports.service";
 import { ExcelService } from "./excel.service";
@@ -219,7 +225,8 @@ export class ReportsController {
 
   @Get("trial-balance")
   @ApiOperation({
-    summary: "15b. Trial Balance (Ledgers, Debits, Credits, Balance Verification)",
+    summary:
+      "15b. Trial Balance (Ledgers, Debits, Credits, Balance Verification)",
   })
   async getTrialBalance(@Query() filters: ReportFiltersDto) {
     return this.reportsService.getTrialBalance(filters);
@@ -227,7 +234,8 @@ export class ReportsController {
 
   @Get("cash-flow")
   @ApiOperation({
-    summary: "15c. Cash Flow Statement (Operating Inflows, Outflows, Net Cash Flow)",
+    summary:
+      "15c. Cash Flow Statement (Operating Inflows, Outflows, Net Cash Flow)",
   })
   async getCashFlow(@Query() filters: ReportFiltersDto) {
     return this.reportsService.getCashFlow(filters);
@@ -243,7 +251,8 @@ export class ReportsController {
 
   @Get(["products", "product"])
   @ApiOperation({
-    summary: "17. Product Report with SKU sales, cost, profit margins and stock",
+    summary:
+      "17. Product Report with SKU sales, cost, profit margins and stock",
   })
   async getProductReport(@Query() filters: ReportFiltersDto) {
     return this.reportsService.getProductReport(filters);
@@ -251,7 +260,8 @@ export class ReportsController {
 
   @Get(["annual", "annual-report"])
   @ApiOperation({
-    summary: "18. Annual Report with 12-month summary of turnover, profit and expenses",
+    summary:
+      "18. Annual Report with 12-month summary of turnover, profit and expenses",
   })
   async getAnnualReport(@Query() filters: ReportFiltersDto) {
     return this.reportsService.getAnnualReport(filters);

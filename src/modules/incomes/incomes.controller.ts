@@ -95,10 +95,7 @@ export class IncomesController {
   @Permissions("income:manage")
   @Patch(":id")
   @Put(":id")
-  update(
-    @Param("id") id: string,
-    @Body() updateIncomeDto: UpdateIncomeDto,
-  ) {
+  update(@Param("id") id: string, @Body() updateIncomeDto: UpdateIncomeDto) {
     return this.incomesService.update(id, updateIncomeDto);
   }
 
