@@ -36,6 +36,20 @@ export class CreatePurchaseReturnDto {
   @IsString()
   returnNumber?: string;
 
+  /** Idempotency key: a retried request with the same key creates the return only once */
+  @IsOptional()
+  @IsString()
+  clientRequestId?: string;
+
+  /** Cash refunded now (optional); recorded as a payment so the cash book matches */
+  @IsOptional()
+  @IsNumber()
+  refundAmount?: number;
+
+  @IsOptional()
+  @IsString()
+  refundMethod?: string;
+
   @IsDateString()
   returnDate: string;
 

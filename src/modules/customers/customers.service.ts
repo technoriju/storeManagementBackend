@@ -1,12 +1,12 @@
-import { Injectable, NotFoundException, ConflictException, OnModuleInit, Logger } from "@nestjs/common";
+import { Injectable, NotFoundException, ConflictException, Logger } from "@nestjs/common";
+import { isStockedStatus, POSTED_STATUS_VALUES } from "../inventory/stock-ledger.helper";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateCustomerDto } from "./dto/create-customer.dto";
 import { UpdateCustomerDto } from "./dto/update-customer.dto";
 
-export function calculateCustomerLedger(sales: any[], payments: any[]): number {
-  const validSales = (sales || []).filter(
-    (s) => !s.status || !["cancelled", "CANCELLED"].includes(s.status)
-  );
+export function calculateCustomerLedger(sales: any[], payments: any[], openingBalance: any = 0): number {
+  // Only posted documents (Completed / Received) are owed - same rule as stock (audit SAL-08)
+  const validSales = (sales || []).filter((d) => isStockedStatus(d.status));
 
   // Sort sales chronologically by date/createdAt/id
   const sortedSales = [...validSales].sort((a, b) => {
@@ -31,7 +31,8 @@ export function calculateCustomerLedger(sales: any[], payments: any[]): number {
       .filter(Boolean)
   );
 
-  let runningBalance = 0;
+  // Opening balance carried in from before the system (audit PAY-04)
+  let runningBalance = Number(openingBalance || 0);
   let pIdx = 0;
 
   for (const s of sortedSales) {
@@ -103,7 +104,7 @@ export async function recalculateCustomerBalance(
       sales: {
         where: {
           deletedAt: null,
-          NOT: { status: { in: ["cancelled", "CANCELLED"] } },
+          status: { in: POSTED_STATUS_VALUES },
         },
         select: {
           id: true,
@@ -127,7 +128,7 @@ export async function recalculateCustomerBalance(
   });
 
   if (!customer) return 0;
-  const balance = calculateCustomerLedger(customer.sales, customer.payments);
+  const balance = calculateCustomerLedger(customer.sales, customer.payments, (customer as any).openingBalance);
   await prisma.customer.update({
     where: { id: customerId },
     data: {
@@ -138,31 +139,39 @@ export async function recalculateCustomerBalance(
 }
 
 @Injectable()
-export class CustomersService implements OnModuleInit {
+export class CustomersService {
   private readonly logger = new Logger(CustomersService.name);
 
   constructor(private readonly prisma: PrismaService) {}
 
-  async onModuleInit() {
-    try {
-      this.logger.log("Syncing all customer outstandingBalances directly in DB...");
-      const customers = await this.prisma.customer.findMany({
-        where: { deletedAt: null },
-        select: { id: true },
-      });
-      for (const c of customers) {
-        await recalculateCustomerBalance(this.prisma, c.id);
-      }
-      this.logger.log(`Synced balances for ${customers.length} customers in DB.`);
-    } catch (err) {
-      this.logger.warn("Initial customer balance calculation warning:", err);
+  /**
+   * Recalculate every customer's balance from the ledger and report what changed.
+   * Replaces the old silent recalculation on every server start (audit PAY-05).
+   */
+  async recalculateAllBalances() {
+    const rows = await this.prisma.customer.findMany({
+      where: { deletedAt: null },
+      select: { id: true, name: true, outstandingBalance: true },
+    });
+    const changed: Array<{ id: number; name: string; before: number; after: number }> = [];
+    for (const r of rows) {
+      const before = Number(r.outstandingBalance || 0);
+      const after = await recalculateCustomerBalance(this.prisma, r.id);
+      if (Math.abs(after - before) > 0.009) changed.push({ id: r.id, name: r.name, before, after });
     }
+    this.logger.log(`Recalculated ${rows.length} customer balances; ${changed.length} changed`);
+    return { total: rows.length, changed };
   }
 
   async create(createCustomerDto: CreateCustomerDto) {
-    const existing = await this.prisma.customer.findFirst({
-      where: { name: createCustomerDto.name, deletedAt: null },
-    });
+    // Two real customers can share a name; only the same phone (or the same name with no phone
+    // on either record, i.e. a retried request) is treated as the same customer (audit PAY-06).
+    const phone = (createCustomerDto as any).phone ? String((createCustomerDto as any).phone).trim() : "";
+    const existing = phone
+      ? await this.prisma.customer.findFirst({ where: { phone, deletedAt: null } })
+      : await this.prisma.customer.findFirst({
+          where: { name: createCustomerDto.name, deletedAt: null, OR: [{ phone: null }, { phone: "" }] },
+        });
     if (existing) {
       return existing;
     }

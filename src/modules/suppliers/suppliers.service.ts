@@ -1,12 +1,12 @@
-import { Injectable, NotFoundException, ConflictException, OnModuleInit, Logger } from "@nestjs/common";
+import { Injectable, NotFoundException, ConflictException, Logger } from "@nestjs/common";
+import { isStockedStatus, POSTED_STATUS_VALUES } from "../inventory/stock-ledger.helper";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateSupplierDto } from "./dto/create-supplier.dto";
 import { UpdateSupplierDto } from "./dto/update-supplier.dto";
 
-export function calculateSupplierLedger(purchases: any[], payments: any[]): number {
-  const validPurchases = (purchases || []).filter(
-    (p) => !p.status || !["cancelled", "CANCELLED"].includes(p.status)
-  );
+export function calculateSupplierLedger(purchases: any[], payments: any[], openingBalance: any = 0): number {
+  // Only posted documents (Completed / Received) are owed - same rule as stock (audit SAL-08)
+  const validPurchases = (purchases || []).filter((d) => isStockedStatus(d.status));
 
   // Sort purchases chronologically by date/createdAt/id
   const sortedPurchases = [...validPurchases].sort((a, b) => {
@@ -31,7 +31,8 @@ export function calculateSupplierLedger(purchases: any[], payments: any[]): numb
       .filter(Boolean)
   );
 
-  let runningBalance = 0;
+  // Opening balance carried in from before the system (audit PAY-04)
+  let runningBalance = Number(openingBalance || 0);
   let pIdx = 0;
 
   for (const pur of sortedPurchases) {
@@ -103,7 +104,7 @@ export async function recalculateSupplierBalance(
       purchases: {
         where: {
           deletedAt: null,
-          NOT: { status: { in: ["cancelled", "CANCELLED"] } },
+          status: { in: POSTED_STATUS_VALUES },
         },
         select: {
           id: true,
@@ -127,7 +128,7 @@ export async function recalculateSupplierBalance(
   });
 
   if (!supplier) return 0;
-  const balance = calculateSupplierLedger(supplier.purchases, supplier.payments);
+  const balance = calculateSupplierLedger(supplier.purchases, supplier.payments, (supplier as any).openingBalance);
   await prisma.supplier.update({
     where: { id: supplierId },
     data: {
@@ -138,25 +139,28 @@ export async function recalculateSupplierBalance(
 }
 
 @Injectable()
-export class SuppliersService implements OnModuleInit {
+export class SuppliersService {
   private readonly logger = new Logger(SuppliersService.name);
 
   constructor(private readonly prisma: PrismaService) {}
 
-  async onModuleInit() {
-    try {
-      this.logger.log("Syncing all supplier outstandingBalances directly in DB...");
-      const suppliers = await this.prisma.supplier.findMany({
-        where: { deletedAt: null },
-        select: { id: true },
-      });
-      for (const s of suppliers) {
-        await recalculateSupplierBalance(this.prisma, s.id);
-      }
-      this.logger.log(`Synced balances for ${suppliers.length} suppliers in DB.`);
-    } catch (err) {
-      this.logger.warn("Initial supplier balance calculation warning:", err);
+  /**
+   * Recalculate every supplier's balance from the ledger and report what changed.
+   * Replaces the old silent recalculation on every server start (audit PAY-05).
+   */
+  async recalculateAllBalances() {
+    const rows = await this.prisma.supplier.findMany({
+      where: { deletedAt: null },
+      select: { id: true, name: true, outstandingBalance: true },
+    });
+    const changed: Array<{ id: number; name: string; before: number; after: number }> = [];
+    for (const r of rows) {
+      const before = Number(r.outstandingBalance || 0);
+      const after = await recalculateSupplierBalance(this.prisma, r.id);
+      if (Math.abs(after - before) > 0.009) changed.push({ id: r.id, name: r.name, before, after });
     }
+    this.logger.log(`Recalculated ${rows.length} supplier balances; ${changed.length} changed`);
+    return { total: rows.length, changed };
   }
 
   async create(createSupplierDto: CreateSupplierDto) {

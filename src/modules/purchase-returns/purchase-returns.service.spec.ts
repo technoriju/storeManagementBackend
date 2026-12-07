@@ -22,8 +22,15 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       create: jest.fn(),
       findMany: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    },
+    purchaseItem: {
+      findMany: jest.fn().mockResolvedValue([
+        { productId: 10n, productUnitId: 1n, quantity: 10, total: 1000, productUnit: { id: 1n, unitId: 1, conversionFactor: 1 } },
+      ]),
     },
     purchaseReturnItem: {
+      findMany: jest.fn().mockResolvedValue([]),
       updateMany: jest.fn(),
     },
     warehouse: {
@@ -83,6 +90,7 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       };
 
       mockPrisma.purchase.findFirst.mockResolvedValue(parentPurchase);
+      mockTx.purchase.findUnique.mockResolvedValue(parentPurchase);
 
       mockTx.product.findUnique.mockResolvedValue({
         id: 10n,
@@ -251,8 +259,8 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       await service.remove(returnId);
 
       // Verify soft delete return
-      expect(mockTx.purchaseReturn.update).toHaveBeenCalledWith({
-        where: { id: returnId },
+      expect(mockTx.purchaseReturn.updateMany).toHaveBeenCalledWith({
+        where: { id: returnId, deletedAt: null },
         data: { deletedAt: expect.any(Date) },
       });
       expect(mockTx.purchaseReturnItem.updateMany).toHaveBeenCalledWith({

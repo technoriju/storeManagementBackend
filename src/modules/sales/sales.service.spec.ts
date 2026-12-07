@@ -16,6 +16,10 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
     },
     sale: {
       update: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    },
+    saleReturn: {
+      findMany: jest.fn().mockResolvedValue([]),
     },
     saleItem: {
       deleteMany: jest.fn(),
@@ -50,6 +54,9 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
       findFirst: jest.fn(),
       findMany: jest.fn(),
       update: jest.fn(),
+    },
+    saleReturn: {
+      count: jest.fn().mockResolvedValue(0),
     },
     $transaction: jest.fn((cb) => cb(mockTx)),
   };
@@ -99,6 +106,7 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
         where: { id: saleId, deletedAt: null },
         include: {
           items: {
+            where: { deletedAt: null },
             include: {
               productUnit: true,
             },
@@ -134,8 +142,9 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
         where: { saleId },
         data: { deletedAt: expect.any(Date) },
       });
-      expect(mockTx.sale.update).toHaveBeenCalledWith({
-        where: { id: saleId },
+      // the sale row is claimed (soft-deleted) atomically before stock is reversed
+      expect(mockTx.sale.updateMany).toHaveBeenCalledWith({
+        where: { id: saleId, deletedAt: null },
         data: { deletedAt: expect.any(Date) },
       });
     });
@@ -179,6 +188,9 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
       mockTx.sale.update.mockResolvedValue({ id: saleId, grandTotal: 800 });
 
       const updateDto: any = {
+        subTotal: 800,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 800,
         items: [
           {

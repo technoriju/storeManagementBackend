@@ -36,6 +36,11 @@ export class AdjustStockDto {
   @IsString()
   reason?: string;
 
+  @ApiPropertyOptional({ description: "Idempotency key: a retried request with the same key is applied only once" })
+  @IsOptional()
+  @IsString()
+  clientRequestId?: string;
+
   @ApiPropertyOptional({ description: "Optional notes", example: "Quarterly stock audit reconciliation" })
   @IsOptional()
   @IsString()

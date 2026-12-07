@@ -4,13 +4,17 @@ import { CreateSaleReturnDto } from "./dto/create-sale-return.dto";
 import { recalculateCustomerBalance } from "../customers/customers.service";
 import {
   applyStockDelta,
+  attachProductUnits,
   isCancelledStatus,
+  isStockedStatus,
+  lineBaseQuantity,
   resolveWarehouseId,
   round4,
   strictStockEnabled,
 } from "../inventory/stock-ledger.helper";
-
-const RETURN_EPSILON = 0.0001;
+import { generateReturnNumber, resolveReturnLines } from "../inventory/returns.helper";
+import { derivePaymentState } from "../../common/money/document-totals";
+import { normalizePaymentMethod } from "../payments/payment-types";
 
 @Injectable()
 export class SaleReturnsService {
@@ -25,43 +29,19 @@ export class SaleReturnsService {
       select: { totalAmount: true },
     });
     const totalReturned = allReturns.reduce((sum: number, r: any) => sum + Number(r.totalAmount || 0), 0);
-    const paidAmt = Number(sale.paid || 0);
-    const effectiveTotal = Math.max(0, Number(sale.grandTotal || 0) - totalReturned);
-    const newDue = Math.max(0, Number((effectiveTotal - paidAmt).toFixed(2)));
-    let newPayStatus: string;
-    if (newDue === 0 && (paidAmt > 0 || effectiveTotal === 0)) newPayStatus = "Paid";
-    else if (paidAmt > 0) newPayStatus = "Partial";
-    else newPayStatus = "Unpaid";
-
-    await tx.sale.update({
-      where: { id: saleId },
-      data: { due: newDue, paymentStatus: newPayStatus },
-    });
-  }
-
-  /**
-   * Base-unit factor for a returned line.
-   * Mirrors SalesService: stock is held in the smallest unit, a 'base' (e.g. Box) line is
-   * quantity x conversionRate, a 'sub' (e.g. Piece) line is quantity x 1.
-   * When the returned line is in the same unit as the original sale line we reuse that exact factor.
-   */
-  private resolveFactor(item: any, product: any, pu: any, matchingSaleItem: any, soldFactor: number | null): number {
-    if (pu && item.productUnitId) return Number(pu.conversionFactor || 1);
-
-    const soldType = matchingSaleItem?.unitType;
-    const sameUnit = !item.unitType || !soldType || item.unitType === soldType;
-    if (soldFactor !== null && sameUnit) return soldFactor;
-
-    if (item.unitType === "base") {
-      return Number(item.conversionRate || matchingSaleItem?.conversionRate || product.conversionRate || 1) || 1;
-    }
-    if (item.unitType === "sub") return 1;
-    return pu ? Number(pu.conversionFactor || 1) : 1;
+    const state = derivePaymentState(Number(sale.grandTotal || 0), Number(sale.paid || 0), totalReturned);
+    await tx.sale.update({ where: { id: saleId }, data: state });
   }
 
   async create(createDto: CreateSaleReturnDto) {
-    const { items, saleId, ...returnData } = createDto;
+    const { items, saleId, clientRequestId, refundAmount, refundMethod, ...returnData } = createDto as any;
     const saleIdBigInt = BigInt(saleId);
+
+    // Idempotency (audit MOB-06)
+    if (clientRequestId) {
+      const already = await this.prisma.saleReturn.findFirst({ where: { clientRequestId, deletedAt: null } });
+      if (already) return this.findOne(already.id);
+    }
 
     const sale = await this.prisma.sale.findFirst({
       where: { id: saleIdBigInt, deletedAt: null },
@@ -72,98 +52,46 @@ export class SaleReturnsService {
     if (isCancelledStatus(sale.status)) {
       throw new BadRequestException("Cannot create a return for a cancelled sale");
     }
+    // A Pending/Ordered sale never took stock out, so nothing can come back (audit RET-02)
+    if (!isStockedStatus(sale.status)) {
+      throw new BadRequestException(`Cannot return goods from a sale in status '${sale.status}'`);
+    }
     if (!items || items.length === 0) {
       throw new BadRequestException("A return must contain at least one item");
     }
-    for (const it of items) {
-      if (!(Number(it.quantity) > 0)) {
-        throw new BadRequestException("Return quantity must be greater than zero");
-      }
+    const totalAmount = Number(returnData.totalAmount || 0);
+    const refund = refundAmount !== undefined && refundAmount !== null ? Number(refundAmount) : 0;
+    if (refund < 0 || refund > totalAmount + 0.005) {
+      throw new BadRequestException("refundAmount must be between 0 and the return total");
     }
 
-    const returnNumber = returnData.returnNumber || `SRT-${Date.now().toString().slice(-6)}`;
+    const returnNumber = returnData.returnNumber || generateReturnNumber("SRT");
 
-    return this.prisma.$transaction(async (tx) => {
+    try {
+    return await this.prisma.$transaction(async (tx) => {
       const originalSaleItems = await tx.saleItem.findMany({
         where: { saleId: saleIdBigInt, deletedAt: null },
         include: { productUnit: true },
       });
+      const previousReturnItems = await attachProductUnits(
+        tx,
+        await tx.saleReturnItem.findMany({
+          where: { saleReturn: { saleId: saleIdBigInt, deletedAt: null }, deletedAt: null },
+        }),
+      );
 
-      // Previously returned quantities (base units) per product
-      const previousReturnItems = await tx.saleReturnItem.findMany({
-        where: { saleReturn: { saleId: saleIdBigInt, deletedAt: null }, deletedAt: null },
+      const resolvedItems = await resolveReturnLines(tx, {
+        label: "sale",
+        originalLines: originalSaleItems,
+        previousReturnLines: previousReturnItems,
+        items,
+        totalAmount,
       });
-      const prevPuIds = Array.from(
-        new Set(previousReturnItems.filter((r) => r.productUnitId).map((r) => r.productUnitId as bigint)),
-      );
-      const prevPus = prevPuIds.length
-        ? await tx.productUnit.findMany({ where: { id: { in: prevPuIds } } })
-        : [];
-      const prevFactor = new Map<string, number>(
-        prevPus.map((p) => [p.id.toString(), Number(p.conversionFactor || 1)] as [string, number]),
-      );
-      const alreadyReturned = new Map<string, number>();
-      for (const r of previousReturnItems) {
-        const f = r.productUnitId ? prevFactor.get(r.productUnitId.toString()) ?? 1 : 1;
-        const k = r.productId.toString();
-        alreadyReturned.set(k, (alreadyReturned.get(k) || 0) + Number(r.quantity) * f);
-      }
-
-      const soldBase = new Map<string, number>();
-      for (const si of originalSaleItems) {
-        const f = si.productUnit?.conversionFactor ? Number(si.productUnit.conversionFactor) : 1;
-        const k = si.productId.toString();
-        soldBase.set(k, (soldBase.get(k) || 0) + Number(si.quantity) * f);
-      }
-
-      const resolvedItems: any[] = [];
-      const requestedBase = new Map<string, number>();
-      for (const item of items) {
-        const prodId = BigInt(item.productId);
-        const product = await tx.product.findUnique({
-          where: { id: prodId },
-          include: { productUnits: true },
-        });
-        if (!product) throw new NotFoundException(`Product ${item.productId} not found`);
-
-        const matchingSaleItem = originalSaleItems.find((si) => si.productId === prodId);
-        if (!matchingSaleItem) {
-          throw new BadRequestException(`Product ${item.productId} was not sold on this invoice`);
-        }
-
-        let pu: any = item.productUnitId ? await tx.productUnit.findUnique({ where: { id: BigInt(item.productUnitId) } }) : null;
-        const soldPu: any = matchingSaleItem.productUnit || null;
-        if (!pu) pu = soldPu;
-        const soldFactor = soldPu?.conversionFactor ? Number(soldPu.conversionFactor) : null;
-
-        const factor = this.resolveFactor(item, product, pu, matchingSaleItem, soldFactor);
-        const baseQuantity = round4(Number(item.quantity) * factor);
-
-        const k = prodId.toString();
-        requestedBase.set(k, (requestedBase.get(k) || 0) + baseQuantity);
-
-        resolvedItems.push({
-          ...item,
-          productId: prodId,
-          productUnitId: pu ? pu.id : null,
-          unitId: pu?.unitId ?? (product.baseUnitId || 1),
-          baseQuantity,
-        });
-      }
-
-      // Validate: never return more than sold minus what was already returned
-      for (const [k, req] of requestedBase) {
-        const available = (soldBase.get(k) || 0) - (alreadyReturned.get(k) || 0);
-        if (req > available + RETURN_EPSILON) {
-          throw new BadRequestException(
-            `Return quantity for product ${k} exceeds the returnable quantity (${round4(Math.max(0, available))})`,
-          );
-        }
-      }
 
       const saleReturn = await tx.saleReturn.create({
         data: {
           ...returnData,
+          clientRequestId: clientRequestId || null,
           saleId: saleIdBigInt,
           returnNumber,
           returnDate: new Date(returnData.returnDate),
@@ -177,13 +105,14 @@ export class SaleReturnsService {
               taxAmount: item.taxAmount || 0,
               discount: item.discount || 0,
               total: item.total,
+              baseQuantity: item.baseQuantity,
             })),
           },
         },
         include: { items: { include: { product: true } }, sale: true },
       });
 
-      // Restock into the warehouse the goods were sold from (no hard-coded fallback id)
+      // Restock into the warehouse the goods were sold from
       const targetWarehouseId = await resolveWarehouseId(tx, sale.warehouseId);
       if (!targetWarehouseId) {
         throw new BadRequestException("No warehouse is configured to receive the returned stock");
@@ -194,7 +123,6 @@ export class SaleReturnsService {
           warehouseId: targetWarehouseId,
           delta: item.baseQuantity,
         });
-
         await tx.stockTransaction.create({
           data: {
             productId: item.productId,
@@ -206,13 +134,27 @@ export class SaleReturnsService {
             baseQuantity: item.baseQuantity,
           },
         });
-
         try {
           await tx.product.update({
             where: { id: item.productId },
             data: { version: { increment: 1 }, updatedAt: new Date() },
           });
         } catch (_) {}
+      }
+
+      // Cash handed back to the customer is recorded, so the cash book matches (audit RET-04)
+      if (refund > 0) {
+        await tx.payment.create({
+          data: {
+            paymentDate: new Date(),
+            amount: refund,
+            paymentMethod: normalizePaymentMethod(refundMethod),
+            referenceNumber: returnNumber,
+            type: "pay",
+            notes: `Refund for sale return ${returnNumber}`,
+            customerId: sale.customerId,
+          },
+        });
       }
 
       await this.refreshSaleDue(tx, saleIdBigInt);
@@ -223,6 +165,13 @@ export class SaleReturnsService {
 
       return saleReturn;
     }, { maxWait: 10000, timeout: 30000 });
+    } catch (err: any) {
+      if (clientRequestId && err?.code === "P2002") {
+        const winner = await this.prisma.saleReturn.findFirst({ where: { clientRequestId, deletedAt: null } });
+        if (winner) return this.findOne(winner.id);
+      }
+      throw err;
+    }
   }
 
   async findAll() {
@@ -253,10 +202,12 @@ export class SaleReturnsService {
   async remove(id: bigint) {
     const item = await this.findOne(id);
     return this.prisma.$transaction(async (tx) => {
-      const result = await tx.saleReturn.update({
-        where: { id },
+      // Claim the row first so two concurrent deletes cannot both reverse stock (audit RET-05)
+      const claimed = await tx.saleReturn.updateMany({
+        where: { id, deletedAt: null },
         data: { deletedAt: new Date() },
       });
+      if (!claimed || claimed.count !== 1) throw new NotFoundException("Sale return not found");
       await tx.saleReturnItem.updateMany({
         where: { saleReturnId: id },
         data: { deletedAt: new Date() },
@@ -265,36 +216,26 @@ export class SaleReturnsService {
       // Take the previously restocked quantity back out of the warehouse
       const targetWarehouseId = await resolveWarehouseId(tx, item.sale?.warehouseId);
       if (targetWarehouseId && item.items && item.items.length > 0) {
-        const puIds = Array.from(
-          new Set(item.items.filter((i) => i.productUnitId).map((i) => i.productUnitId as bigint)),
-        );
-        const pus = puIds.length ? await tx.productUnit.findMany({ where: { id: { in: puIds } } }) : [];
-        const puById = new Map<string, any>(pus.map((p) => [p.id.toString(), p] as [string, any]));
-
-        for (const retItem of item.items) {
-          const pu: any = retItem.productUnitId ? puById.get(retItem.productUnitId.toString()) : null;
-          const factor = pu?.conversionFactor ? Number(pu.conversionFactor) : 1;
-          const baseQty = round4(Number(retItem.quantity) * factor);
-
+        const retItems = await attachProductUnits(tx, item.items as any[]);
+        for (const retItem of retItems as any[]) {
+          const baseQty = round4(lineBaseQuantity(retItem));
           await applyStockDelta(tx, {
             productId: retItem.productId,
             warehouseId: targetWarehouseId,
             delta: -baseQty,
             strict: strictStockEnabled(),
           });
-
           await tx.stockTransaction.create({
             data: {
               productId: retItem.productId,
               warehouseId: targetWarehouseId,
               transactionType: "SALE_RETURN_CANCELLED",
               referenceId: `SALE-RETURN-${id}`,
-              unitId: pu?.unitId ?? retItem.product?.baseUnitId ?? null,
+              unitId: retItem.productUnit?.unitId ?? retItem.product?.baseUnitId ?? null,
               unitQuantity: -Number(retItem.quantity),
               baseQuantity: -baseQty,
             },
           });
-
           try {
             await tx.product.update({
               where: { id: retItem.productId },
@@ -304,12 +245,20 @@ export class SaleReturnsService {
         }
       }
 
+      // Refund recorded for this return goes with it
+      if (item.returnNumber && tx.payment?.updateMany) {
+        await tx.payment.updateMany({
+          where: { referenceNumber: item.returnNumber, customerId: item.sale?.customerId ?? null, type: "pay", deletedAt: null },
+          data: { deletedAt: new Date() },
+        });
+      }
+
       await this.refreshSaleDue(tx, item.saleId);
 
       if (item.sale?.customerId) {
         await recalculateCustomerBalance(tx, item.sale.customerId);
       }
-      return result;
+      return { ...item, deletedAt: new Date() };
     });
   }
 }

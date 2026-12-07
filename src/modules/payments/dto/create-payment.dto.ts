@@ -48,6 +48,16 @@ export class CreatePaymentDto {
   @IsNumber()
   supplierId?: number;
 
+  @ApiProperty({ description: "Bank / cash account the money went into or out of", required: false })
+  @IsOptional()
+  @IsNumber()
+  bankAccountId?: number;
+
+  @ApiProperty({ description: "Idempotency key: a retried request with the same key creates one payment", required: false })
+  @IsOptional()
+  @IsString()
+  clientRequestId?: string;
+
   @ApiProperty({ description: "Payment date", required: false })
   @IsOptional()
   paymentDate?: any;

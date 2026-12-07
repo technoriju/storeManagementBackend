@@ -13,10 +13,12 @@ import { SettingsService } from "./settings.service";
 import { CreateSettingDto } from "./dto/create-setting.dto";
 import { UpdateSettingDto } from "./dto/update-setting.dto";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../auth/guards/permissions.guard";
+import { Permissions } from "../auth/decorators/permissions.decorator";
 
 @ApiTags("Settings")
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("settings")
 export class SettingsController {
   constructor(private readonly service: SettingsService) {}
@@ -34,18 +36,21 @@ export class SettingsController {
   }
 
   @ApiOperation({ summary: "Update or create a setting by key" })
+  @Permissions("settings:general")
   @Put(":key")
   updateByKey(@Param("key") key: string, @Body() dto: UpdateSettingDto) {
     return this.service.upsert(key, dto.value, dto.deviceId);
   }
 
   @ApiOperation({ summary: "Create or upsert a setting" })
+  @Permissions("settings:general")
   @Post()
   create(@Body() dto: CreateSettingDto) {
     return this.service.upsert(dto.key, dto.value, dto.deviceId);
   }
 
   @ApiOperation({ summary: "Delete a setting by key" })
+  @Permissions("settings:general")
   @Delete(":key")
   remove(@Param("key") key: string) {
     return this.service.remove(key);

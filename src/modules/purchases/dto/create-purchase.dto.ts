@@ -83,6 +83,10 @@ export class CreatePurchaseDto {
   @IsNumber()
   grandTotal: number;
 
+  @IsOptional()
+  @IsNumber()
+  shipping?: number;
+
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => PurchaseItemDto)

@@ -9,7 +9,7 @@ describe("SaleReturnsService - stock integrity", () => {
   const mkTx = (): any => ({
     saleItem: { findMany: jest.fn() },
     saleReturnItem: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn() },
-    saleReturn: { create: jest.fn(), update: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
+    saleReturn: { create: jest.fn(), update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }), findMany: jest.fn().mockResolvedValue([]) },
     sale: { findUnique: jest.fn(), update: jest.fn() },
     product: { findUnique: jest.fn(), update: jest.fn() },
     productUnit: { findUnique: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
@@ -45,7 +45,7 @@ describe("SaleReturnsService - stock integrity", () => {
 
   function arrangeSale(extra: any = {}) {
     prisma.sale.findFirst.mockResolvedValue({ id: 1n, warehouseId: 3, customerId: null, status: "COMPLETED", ...extra });
-    tx.saleItem.findMany.mockResolvedValue([{ productId: 10n, quantity: 2, unitType: "base", productUnit: boxPu }]);
+    tx.saleItem.findMany.mockResolvedValue([{ productId: 10n, quantity: 2, unitType: "base", total: 200, productUnit: boxPu }]);
     tx.product.findUnique.mockResolvedValue({ id: 10n, baseUnitId: 1, productUnits: [boxPu] });
     tx.saleReturn.create.mockResolvedValue({ id: 77n, items: [], sale: {} });
     tx.sale.findUnique.mockResolvedValue({ id: 1n, paid: 0, grandTotal: 200 });

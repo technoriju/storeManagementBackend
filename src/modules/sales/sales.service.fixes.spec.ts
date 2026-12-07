@@ -14,10 +14,11 @@ describe("SalesService - audit regression tests", () => {
     warehouse: { findUnique: jest.fn().mockResolvedValue({ id: 1 }), findFirst: jest.fn().mockResolvedValue({ id: 1 }) },
     branch: { findUnique: jest.fn() },
     customer: { findUnique: jest.fn().mockResolvedValue({ id: 5, outstandingBalance: 0 }), update: jest.fn() },
-    sale: { create: jest.fn(), update: jest.fn() },
+    sale: { create: jest.fn(), update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    saleReturn: { findMany: jest.fn().mockResolvedValue([]) },
     saleItem: { updateMany: jest.fn(), deleteMany: jest.fn(), createMany: jest.fn() },
     saleReturnItem: { findMany: jest.fn().mockResolvedValue([]) },
-    salePayment: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn(), deleteMany: jest.fn(), delete: jest.fn(), create: jest.fn() },
+    salePayment: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn(), deleteMany: jest.fn(), delete: jest.fn(), create: jest.fn(), update: jest.fn() },
     payment: { updateMany: jest.fn(), update: jest.fn().mockResolvedValue({}), create: jest.fn().mockResolvedValue({ id: 50n }), findMany: jest.fn().mockResolvedValue([]) },
     stockBalance: { updateMany: jest.fn().mockResolvedValue({ count: 1 }), create: jest.fn() },
     stockTransaction: { create: jest.fn() },
@@ -27,6 +28,7 @@ describe("SalesService - audit regression tests", () => {
     tx = mkTx();
     prisma = {
       sale: { findFirst: jest.fn(), findMany: jest.fn(), update: jest.fn() },
+      saleReturn: { count: jest.fn().mockResolvedValue(0) },
       $transaction: jest.fn((cb: any) => cb(tx)),
     };
     const mod = await Test.createTestingModule({
@@ -99,6 +101,117 @@ describe("SalesService - audit regression tests", () => {
       tx.sale.create.mockResolvedValue({ id: 1n, status: "Completed", items: [] });
       await expect(service.create(createDto("Completed", { paid: 250, due: 0 }))).resolves.toBeDefined();
     });
+
+    describe("SAL-04: stock is counted in the small unit", () => {
+      const boxOf12 = () =>
+        tx.product.findUnique.mockResolvedValue({
+          id: 10n, baseUnitId: 1, subUnitId: 2, conversionRate: 12,
+          productUnits: [{ id: 2n, unitId: 1, conversionFactor: 1 }, { id: 3n, unitId: 2, conversionFactor: 0.0833 }],
+        });
+
+      it("a Box line (unitType base) deducts quantity x conversionRate and stores it on the line", async () => {
+        boxOf12();
+        tx.sale.create.mockResolvedValue({ id: 1n, status: "Completed", items: [] });
+        await service.create(createDto("Completed", {
+          subTotal: 200, grandTotal: 200,
+          items: [{ productId: "10", quantity: 2, unitPrice: 100, total: 200, unitType: "base", conversionRate: 99 }],
+        }));
+        expect(tx.stockBalance.updateMany).toHaveBeenCalledWith({
+          where: { productId: 10n, warehouseId: 1 },
+          data: { quantity: { increment: -24 } },
+        });
+        const line = tx.sale.create.mock.calls[0][0].data.items.create[0];
+        expect(line).toMatchObject({ baseQuantity: 24, unitType: "base", conversionRate: 12 });
+      });
+
+      it("a Packet line (unitType sub) deducts the quantity itself, not boxes", async () => {
+        boxOf12();
+        tx.sale.create.mockResolvedValue({ id: 1n, status: "Completed", items: [] });
+        await service.create(createDto("Completed", {
+          subTotal: 50, grandTotal: 50,
+          items: [{ productId: "10", quantity: 5, unitPrice: 10, total: 50, unitType: "sub" }],
+        }));
+        expect(tx.stockBalance.updateMany).toHaveBeenCalledWith({
+          where: { productId: 10n, warehouseId: 1 },
+          data: { quantity: { increment: -5 } },
+        });
+      });
+    });
+
+    describe("SAL-01/03/05: server-side money and reference checks", () => {
+      it("rejects a line total that does not match quantity x price", async () => {
+        arrangeProduct();
+        await expect(service.create(createDto("Completed", {
+          items: [{ productId: "10", quantity: 4, unitPrice: 25, total: 10 }],
+        }))).rejects.toThrow(/does not match/);
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+      });
+
+      it("rejects a grandTotal that does not match the lines", async () => {
+        arrangeProduct();
+        await expect(service.create(createDto("Completed", { grandTotal: 50 }))).rejects.toThrow(/grandTotal/);
+      });
+
+      it("derives due and paymentStatus instead of trusting the client", async () => {
+        arrangeProduct();
+        tx.sale.create.mockResolvedValue({ id: 1n, status: "Completed", items: [] });
+        await service.create(createDto("Completed", { paid: 40, due: 0, paymentStatus: "Paid" }));
+        expect(tx.sale.create.mock.calls[0][0].data).toMatchObject({ paid: 40, due: 60, paymentStatus: "Partial" });
+      });
+
+      it("rejects an unknown customer instead of turning the sale into walk-in", async () => {
+        arrangeProduct();
+        tx.customer.findUnique.mockResolvedValue(null);
+        await expect(service.create(createDto("Completed", { customerId: 999 }))).rejects.toThrow(/Customer 999 not found/);
+      });
+
+      it("rejects an unknown status", async () => {
+        await expect(service.create(createDto("Complete"))).rejects.toThrow(/Invalid sale status/);
+      });
+    });
+
+    describe("SAL-02: customer balance adjustment needs permission", () => {
+      const cashier = { permissions: ["pos:create"] };
+      const manager = { permissions: ["customers:adjust_balance"] };
+      const withPrev = (extra: any = {}) =>
+        createDto("Completed", { customerId: 5, showPreviousBalance: true, previousDue: 500, advancePayment: 0, ...extra });
+
+      beforeEach(() => {
+        arrangeProduct();
+        tx.customer.findUnique.mockResolvedValue({ id: 5, outstandingBalance: 200 });
+        tx.sale.create.mockResolvedValue({ id: 1n, invoiceNumber: "INV-1", status: "Completed", items: [] });
+      });
+
+      it("rejects an adjustment from a user without the permission and writes nothing", async () => {
+        await expect(service.create(withPrev({ balanceAdjustment: 300 }), cashier)).rejects.toThrow(/customers:adjust_balance/);
+        expect(tx.sale.create).not.toHaveBeenCalled();
+        expect(tx.payment.create).not.toHaveBeenCalled();
+      });
+
+      it("a stale previous due without balanceAdjustment is not an adjustment (POS offline case)", async () => {
+        await expect(service.create(withPrev(), cashier)).resolves.toBeDefined();
+        expect(tx.sale.create).toHaveBeenCalledWith(
+          expect.objectContaining({ data: expect.objectContaining({ previousDue: 200 }) }),
+        );
+      });
+
+      it("allows the adjustment for a user with customers:manage", async () => {
+        await service.create(withPrev({ balanceAdjustment: 300 }), manager);
+        expect(tx.payment.create).toHaveBeenCalledWith(
+          expect.objectContaining({ data: expect.objectContaining({ paymentMethod: "adjustment", amount: 300 }) }),
+        );
+      });
+
+      it("with no adjustment, stores the real previous balance instead of a stale client figure", async () => {
+        await service.create(withPrev({ balanceAdjustment: 0 }), cashier);
+        expect(tx.sale.create).toHaveBeenCalledWith(
+          expect.objectContaining({ data: expect.objectContaining({ previousDue: 200 }) }),
+        );
+        expect(tx.payment.create).not.toHaveBeenCalledWith(
+          expect.objectContaining({ data: expect.objectContaining({ paymentMethod: "adjustment" }) }),
+        );
+      });
+    });
   });
 
   describe("update", () => {
@@ -134,6 +247,7 @@ describe("SalesService - audit regression tests", () => {
       tx.sale.update.mockResolvedValue({ id: 1n, items: [] });
       await service.update(1n, {
         status: "Completed",
+        subTotal: 50, taxTotal: 0, discountTotal: 0, grandTotal: 50,
         items: [{ productId: "10", quantity: 5, unitPrice: 10, total: 50 }],
       } as any);
       const calls = tx.stockBalance.updateMany.mock.calls.map((c: any) => c[0].data.quantity.increment);
@@ -173,6 +287,29 @@ describe("SalesService - audit regression tests", () => {
       });
     });
 
+    it("deleting a sale also deletes its returns and the cash refunds paid for them", async () => {
+      prisma.sale.findFirst.mockResolvedValue(sale());
+      tx.saleReturn.findMany.mockResolvedValue([{ id: 7n, returnNumber: "SRT-1" }]);
+      tx.saleReturn.updateMany = jest.fn();
+      tx.saleReturnItem.updateMany = jest.fn();
+      tx.bankAccount = { update: jest.fn() };
+      tx.payment.findMany.mockImplementation((a: any) =>
+        Promise.resolve(a.where.referenceNumber ? [{ id: 300n, amount: 80, type: "pay", bankAccountId: 2 }] : []),
+      );
+      await service.remove(1n);
+      expect(tx.saleReturn.updateMany).toHaveBeenCalledWith({ where: { id: { in: [7n] } }, data: { deletedAt: expect.any(Date) } });
+      expect(tx.saleReturnItem.updateMany).toHaveBeenCalledWith({ where: { saleReturnId: { in: [7n] } }, data: { deletedAt: expect.any(Date) } });
+      expect(tx.payment.findMany).toHaveBeenCalledWith({
+        where: { referenceNumber: { in: ["SRT-1"] }, customerId: 5, type: "pay", deletedAt: null },
+      });
+      expect(tx.payment.updateMany).toHaveBeenCalledWith({ where: { id: { in: [300n] } }, data: { deletedAt: expect.any(Date) } });
+      // the refund had taken 80 out of the bank account: it goes back
+      expect(tx.bankAccount.update).toHaveBeenCalledWith({
+        where: { id: 2 },
+        data: { currentBalance: { increment: 80 }, version: { increment: 1 } },
+      });
+    });
+
     it("BUG-08: deleting a Pending sale does not create phantom stock", async () => {
       prisma.sale.findFirst.mockResolvedValue(sale("Pending"));
       await service.remove(1n);
@@ -185,6 +322,9 @@ describe("SalesService - audit regression tests", () => {
         { id: 1n, paymentId: 100n, payment: { id: 100n, referenceNumber: "OLD-ADV" } },
         { id: 2n, paymentId: 101n, payment: { id: 101n, referenceNumber: "INV-1" } },
       ]);
+      tx.payment.findMany.mockImplementation((a: any) =>
+        Promise.resolve(a.where.id ? a.where.id.in.map((id: bigint) => ({ id, amount: 50, type: "receive" })) : []),
+      );
       await service.remove(1n);
       const softDeleted = tx.payment.updateMany.mock.calls.filter((c: any) => c[0].data.deletedAt).map((c: any) => c[0].where);
       expect(softDeleted).toContainEqual({ id: { in: [101n] } });

@@ -5,12 +5,18 @@ import { AuthGuard } from "@nestjs/passport";
 export class JwtAuthGuard extends AuthGuard("jwt") {
   handleRequest(err: any, user: any, info: any) {
     if (err || !user) {
-      if (process.env.NODE_ENV !== "production") {
+      // Dev-only bypass, now opt-in. It used to apply whenever NODE_ENV was not "production",
+      // so an unauthenticated request was treated as admin by default (audit SEC-00).
+      const devBypass =
+        process.env.NODE_ENV !== "production" &&
+        String(process.env.AUTH_DEV_BYPASS ?? "").trim().toLowerCase() === "true";
+      if (devBypass) {
         return {
           id: 1,
           username: "admin",
           email: "admin@pos.local",
           role: "admin",
+          permissions: ["*"],
           companyId: 1,
           branchId: 1,
         };

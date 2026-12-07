@@ -14,6 +14,7 @@ describe("InventoryService", () => {
       update: jest.fn(),
     },
     warehouse: {
+      findUnique: jest.fn().mockResolvedValue({ id: 9 }),
       findFirst: jest.fn(),
       create: jest.fn(),
     },
@@ -32,6 +33,7 @@ describe("InventoryService", () => {
     },
     stockTransaction: {
       findMany: jest.fn(),
+      findUnique: jest.fn(),
       create: jest.fn(),
     },
     $transaction: jest.fn(),
@@ -179,6 +181,7 @@ describe("InventoryService", () => {
           stockBalance: {
             findFirst: jest.fn().mockResolvedValue({ id: BigInt(10), quantity: 15 }),
             update: jest.fn().mockResolvedValue({ id: BigInt(10), quantity: 25 }),
+            updateMany: jest.fn().mockResolvedValue({ count: 1 }),
           },
           stockTransaction: {
             create: jest.fn().mockResolvedValue({ id: BigInt(101) }),
@@ -220,6 +223,7 @@ describe("InventoryService", () => {
           ),
           create: jest.fn().mockResolvedValue({ id: BigInt(11) }),
           update: jest.fn().mockResolvedValue({ id: BigInt(10) }),
+          updateMany: jest.fn().mockResolvedValue({ count: currentQuantity === null ? 0 : 1 }),
         },
         stockTransaction: {
           create: jest.fn().mockResolvedValue({ id: BigInt(102) }),
@@ -232,6 +236,33 @@ describe("InventoryService", () => {
       mockPrisma.$transaction.mockImplementation(async (callback: any) => callback(tx));
       return tx;
     };
+
+    it("STK-01: a retried adjustment with the same clientRequestId is applied only once", async () => {
+      const tx = setupAdjustment(10);
+      mockPrisma.stockTransaction.findUnique.mockResolvedValueOnce(null);
+      await service.adjustStock({
+        productId: 1,
+        adjustmentType: StockAdjustmentType.ADD,
+        quantity: 7,
+        clientRequestId: "adj:1",
+      });
+      expect(tx.stockTransaction.create).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ clientRequestId: "adj:1" }) }),
+      );
+
+      mockPrisma.$transaction.mockClear();
+      mockPrisma.stockTransaction.findUnique.mockResolvedValueOnce({
+        id: BigInt(102), productId: BigInt(1), warehouseId: 1, baseQuantity: 7, referenceId: "ADJ-x",
+      });
+      const res = await service.adjustStock({
+        productId: 1,
+        adjustmentType: StockAdjustmentType.ADD,
+        quantity: 7,
+        clientRequestId: "adj:1",
+      });
+      expect(res).toMatchObject({ duplicate: true, delta: 7 });
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    });
 
     it("should add quantity and record positive delta", async () => {
       const tx = setupAdjustment(10);
@@ -250,9 +281,10 @@ describe("InventoryService", () => {
         newStock: 17,
         referenceId: "Found stock",
       });
-      expect(tx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: BigInt(10) },
-        data: { quantity: 17, version: { increment: 1 } },
+      // atomic increment, not an absolute write (audit STK-02)
+      expect(tx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: BigInt(1), warehouseId: 1 },
+        data: { quantity: { increment: 7 } },
       });
       expect(tx.stockTransaction.create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -266,28 +298,29 @@ describe("InventoryService", () => {
       );
     });
 
-    it("should clamp subtraction at zero and record actual negative delta", async () => {
+    it("STK-03: rejects subtracting more than is on hand (no silent clamp)", async () => {
       const tx = setupAdjustment(3);
 
-      const res = await service.adjustStock({
-        productId: 1,
-        adjustmentType: StockAdjustmentType.SUBTRACT,
-        quantity: 10,
-        reason: "Damaged stock",
-      });
+      await expect(
+        service.adjustStock({
+          productId: 1,
+          adjustmentType: StockAdjustmentType.SUBTRACT,
+          quantity: 10,
+          reason: "Damaged stock",
+        }),
+      ).rejects.toThrow(BadRequestException);
+      expect(tx.stockTransaction.create).not.toHaveBeenCalled();
+    });
 
-      expect(res).toMatchObject({
-        previousStock: 3,
-        delta: -3,
-        newStock: 0,
-      });
+    it("records who made the adjustment and why", async () => {
+      const tx = setupAdjustment(10);
+      await service.adjustStock(
+        { productId: 1, adjustmentType: StockAdjustmentType.SUBTRACT, quantity: 2, reason: "Damaged", notes: "box torn" },
+        42,
+      );
       expect(tx.stockTransaction.create).toHaveBeenCalledWith(
         expect.objectContaining({
-          data: expect.objectContaining({
-            transactionType: "ADJUSTMENT_SUB",
-            unitQuantity: 3,
-            baseQuantity: -3,
-          }),
+          data: expect.objectContaining({ userId: 42, reason: "Damaged", notes: "box torn", baseQuantity: -2 }),
         }),
       );
     });
@@ -313,7 +346,6 @@ describe("InventoryService", () => {
           productId: BigInt(1),
           warehouseId: 9,
           quantity: 12,
-          status: "ACTIVE",
         },
       });
       expect(tx.stockBalance.update).not.toHaveBeenCalled();
@@ -358,6 +390,7 @@ describe("InventoryService", () => {
           stockBalance: {
             findFirst: jest.fn().mockResolvedValue({ id: BigInt(10), quantity: 50 }),
             update: jest.fn().mockResolvedValue({ id: BigInt(10), quantity: 40 }),
+            updateMany: jest.fn().mockResolvedValue({ count: 1 }),
           },
           stockTransaction: {
             create: jest.fn().mockResolvedValue({ id: BigInt(102) }),

@@ -84,6 +84,10 @@ export class CreateSaleDto {
   @IsNumber()
   grandTotal: number;
 
+  @IsOptional()
+  @IsNumber()
+  shipping?: number;
+
   @IsArray()
   @ArrayMinSize(1)
   @ValidateNested({ each: true })

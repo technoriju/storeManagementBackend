@@ -191,11 +191,13 @@ export class DashboardService {
 
         // 7. Total sales return
         this.prisma.saleReturn.aggregate({
+          where: { deletedAt: null, sale: { deletedAt: null } },
           _sum: { totalAmount: true },
         }).catch(() => ({ _sum: { totalAmount: 0 } })),
 
         // 8. Total purchase return
         this.prisma.purchaseReturn.aggregate({
+          where: { deletedAt: null, purchase: { deletedAt: null } },
           _sum: { totalAmount: true },
         }).catch(() => ({ _sum: { totalAmount: 0 } })),
 

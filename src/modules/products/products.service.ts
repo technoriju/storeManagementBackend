@@ -973,7 +973,6 @@ export class ProductsService {
 
   async update(id: any, updateProductsDto: UpdateProductsDto) {
     await this.findOne(id);
-    const rawStock = (updateProductsDto as any).openingStock ?? (updateProductsDto as any).stockQuantity;
     const data = this.mapMobileDtoToPrisma(updateProductsDto, true) as Prisma.ProductUncheckedUpdateInput;
     if (data.subUnitId) {
       const validSub = await this.prisma.subUnit.findFirst({
@@ -993,29 +992,9 @@ export class ProductsService {
     if (product.baseUnitId) {
       await this.ensureProductUnits(product.id, product.baseUnitId, product.subUnitId, Number(product.conversionRate || 1));
     }
-    if (rawStock !== undefined && rawStock !== null && !isNaN(Number(rawStock))) {
-      try {
-        const targetQty = Number(rawStock);
-        let warehouse = await this.prisma.warehouse.findFirst({ where: { deletedAt: null } });
-        if (warehouse) {
-          const balance = await this.prisma.stockBalance.findFirst({
-            where: { productId: product.id, warehouseId: warehouse.id, deletedAt: null }
-          });
-          if (balance) {
-            await this.prisma.stockBalance.update({
-              where: { id: balance.id },
-              data: { quantity: targetQty }
-            });
-          } else {
-            await this.prisma.stockBalance.create({
-              data: { productId: product.id, warehouseId: warehouse.id, quantity: targetQty }
-            });
-          }
-        }
-      } catch (err) {
-        console.warn("Failed to update stock balance on product update:", err);
-      }
-    }
+    // Stock is never written by a product edit: the app sends its local stock figure with every
+    // edit, which silently overwrote the real balance with no stock transaction. Stock changes
+    // only through purchases, sales, returns and stock adjustments (audit STK-06).
     return this.findOne(product.id);
   }
 

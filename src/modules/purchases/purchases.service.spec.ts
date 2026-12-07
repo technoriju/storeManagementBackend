@@ -9,6 +9,7 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
   const mockTx: any = {
     product: {
       findUnique: jest.fn(),
+      update: jest.fn(),
     },
     productUnit: {
       findUnique: jest.fn(),
@@ -17,6 +18,16 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
     purchase: {
       update: jest.fn(),
       create: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      findFirst: jest.fn().mockResolvedValue(null),
+    },
+    purchaseReturn: {
+      findMany: jest.fn().mockResolvedValue([]),
+      updateMany: jest.fn(),
+    },
+    purchaseReturnItem: {
+      findMany: jest.fn().mockResolvedValue([]),
+      updateMany: jest.fn(),
     },
     purchaseItem: {
       deleteMany: jest.fn(),
@@ -27,7 +38,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       findMany: jest.fn().mockResolvedValue([]),
       updateMany: jest.fn(),
       delete: jest.fn(),
+      deleteMany: jest.fn(),
       create: jest.fn(),
+      update: jest.fn(),
     },
     payment: {
       updateMany: jest.fn(),
@@ -40,6 +53,7 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       update: jest.fn(),
       create: jest.fn(),
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      findMany: jest.fn().mockResolvedValue([]),
     },
     stockTransaction: {
       create: jest.fn(),
@@ -59,6 +73,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       findFirst: jest.fn(),
       findMany: jest.fn(),
       update: jest.fn(),
+    },
+    purchaseReturn: {
+      count: jest.fn().mockResolvedValue(0),
     },
     $transaction: jest.fn((cb) => cb(mockTx)),
   };
@@ -108,14 +125,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         where: { id: purchaseId, deletedAt: null },
         include: {
           items: {
-            include: {
-              productUnit: true,
-            },
-          },
-          returns: {
             where: { deletedAt: null },
             include: {
-              items: true,
+              productUnit: true,
             },
           },
         },
@@ -149,8 +161,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         where: { purchaseId },
         data: { deletedAt: expect.any(Date) },
       });
-      expect(mockTx.purchase.update).toHaveBeenCalledWith({
-        where: { id: purchaseId },
+      // the purchase row is claimed (soft-deleted) atomically before stock is reversed
+      expect(mockTx.purchase.updateMany).toHaveBeenCalledWith({
+        where: { id: purchaseId, deletedAt: null },
         data: { deletedAt: expect.any(Date) },
       });
     });
@@ -194,6 +207,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       mockTx.purchase.update.mockResolvedValue({ id: purchaseId, grandTotal: 1500 });
 
       const updateDto: any = {
+        subTotal: 1500,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 1500,
         items: [
           {
@@ -270,6 +286,7 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       };
 
       mockPrisma.purchase.findFirst.mockResolvedValue(existingPurchase);
+      mockTx.purchaseReturnItem.findMany.mockResolvedValueOnce([{ id: 11n, productId: 10n, quantity: 4, productUnitId: null }]);
       mockTx.stockBalance.findUnique.mockResolvedValue({
         id: 50n,
         productId: 10n,
@@ -309,7 +326,7 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       mockPrisma.purchase.findFirst.mockResolvedValue(null);
     };
     const dto = (status: string): any => ({
-      warehouseId: 1, purchaseDate: new Date().toISOString(), status, grandTotal: 100, paid: 0,
+      warehouseId: 1, purchaseDate: new Date().toISOString(), status, subTotal: 100, taxTotal: 0, discountTotal: 0, grandTotal: 100, paid: 0,
       items: [{ productId: "10", quantity: 5, unitPrice: 20, total: 100 }],
     });
 
@@ -371,10 +388,14 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         supplierId: 5,
         warehouseId: 1,
         purchaseDate: new Date().toISOString(),
+        subTotal: 1000,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 1000,
         paid: 0,
         showPreviousBalance: true,
         previousDue: 150, // 150 - 100 = +50 delta
+        balanceAdjustment: 50, // adjustments must be explicit (audit SAL-02)
         advancePayment: 0,
         items: [
           {
@@ -438,10 +459,14 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         supplierId: 5,
         warehouseId: 1,
         purchaseDate: new Date().toISOString(),
+        subTotal: 1000,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 1000,
         paid: 0,
         showPreviousBalance: true,
         previousDue: 60, // 60 - 100 = -40 delta
+        balanceAdjustment: -40,
         advancePayment: 0,
         items: [
           {
@@ -484,6 +509,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         supplierId: 5,
         warehouseId: 1,
         purchaseDate: new Date().toISOString(),
+        subTotal: 1000,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 1000,
         paid: 0,
         clientRequestId: "req_duplicate_test_1",
@@ -536,6 +564,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         supplierId: 5,
         warehouseId: 1,
         purchaseDate: new Date().toISOString(),
+        subTotal: 500,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 500,
         paid: 0,
         clientRequestId: "req_duplicate_race_1",
@@ -584,6 +615,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         supplierId: 5,
         warehouseId: 1,
         purchaseDate: new Date().toISOString(),
+        subTotal: 1000,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 1000,
         paid: 0,
         clientRequestId: "req_retry_3_times",

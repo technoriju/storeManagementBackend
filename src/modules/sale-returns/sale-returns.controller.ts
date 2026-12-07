@@ -3,15 +3,18 @@ import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { SaleReturnsService } from "./sale-returns.service";
 import { CreateSaleReturnDto } from "./dto/create-sale-return.dto";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../auth/guards/permissions.guard";
+import { Permissions } from "../auth/decorators/permissions.decorator";
 
 @ApiTags("Sale Returns")
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("sale-returns")
 export class SaleReturnsController {
   constructor(private readonly saleReturnsService: SaleReturnsService) {}
 
   @ApiOperation({ summary: "Create a new sale return" })
+  @Permissions("sales:return")
   @Post()
   create(@Body() createDto: CreateSaleReturnDto) {
     return this.saleReturnsService.create(createDto);
@@ -30,6 +33,7 @@ export class SaleReturnsController {
   }
 
   @ApiOperation({ summary: "Delete a sale return by id" })
+  @Permissions("sales:return")
   @Delete(":id")
   remove(@Param("id") id: string) {
     return this.saleReturnsService.remove(BigInt(id));

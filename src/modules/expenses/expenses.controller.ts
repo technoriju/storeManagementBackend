@@ -17,10 +17,12 @@ import { UpdateExpenseDto } from "./dto/update-expense.dto";
 import { CreateExpenseCategoryDto } from "./dto/create-expense-category.dto";
 import { UpdateExpenseCategoryDto } from "./dto/update-expense-category.dto";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../auth/guards/permissions.guard";
+import { Permissions } from "../auth/decorators/permissions.decorator";
 
 @ApiTags("Expenses")
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("expenses")
 export class ExpensesController {
   constructor(private readonly expensesService: ExpensesService) {}
@@ -36,6 +38,7 @@ export class ExpensesController {
   }
 
   @ApiOperation({ summary: "Create expense category" })
+  @Permissions("expenses:manage")
   @Post("categories")
   createCategory(@Body() dto: CreateExpenseCategoryDto) {
     return this.expensesService.createCategory(dto);
@@ -48,6 +51,7 @@ export class ExpensesController {
   }
 
   @ApiOperation({ summary: "Update expense category" })
+  @Permissions("expenses:manage")
   @Patch("categories/:id")
   @Put("categories/:id")
   updateCategory(
@@ -58,6 +62,7 @@ export class ExpensesController {
   }
 
   @ApiOperation({ summary: "Delete expense category" })
+  @Permissions("expenses:manage")
   @Delete("categories/:id")
   removeCategory(@Param("id") id: string) {
     return this.expensesService.removeCategory(+id);
@@ -68,6 +73,7 @@ export class ExpensesController {
   // ==========================================
 
   @ApiOperation({ summary: "Create a new expense" })
+  @Permissions("expenses:manage")
   @Post()
   create(@Body() createExpenseDto: CreateExpenseDto) {
     return this.expensesService.create(createExpenseDto);
@@ -86,6 +92,7 @@ export class ExpensesController {
   }
 
   @ApiOperation({ summary: "Update an expense by id" })
+  @Permissions("expenses:manage")
   @Patch(":id")
   @Put(":id")
   update(
@@ -96,6 +103,7 @@ export class ExpensesController {
   }
 
   @ApiOperation({ summary: "Delete an expense by id" })
+  @Permissions("expenses:manage")
   @Delete(":id")
   remove(@Param("id") id: string) {
     return this.expensesService.remove(id);

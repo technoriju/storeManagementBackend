@@ -10,15 +10,19 @@ import {
   Res,
   HttpCode,
   HttpStatus,
+  UseGuards,
 } from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
-import { ApiTags, ApiOperation, ApiConsumes, ApiBody } from "@nestjs/swagger";
+import { ApiTags, ApiOperation, ApiConsumes, ApiBody, ApiBearerAuth } from "@nestjs/swagger";
 import { Response } from "express";
 import { ReportsService } from "./reports.service";
 import { ExcelService } from "./excel.service";
 import { ReportFiltersDto } from "./dto/report-filters.dto";
+import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
 
 @ApiTags("reports")
+@ApiBearerAuth()
+@UseGuards(JwtAuthGuard)
 @Controller("reports")
 export class ReportsController {
   constructor(

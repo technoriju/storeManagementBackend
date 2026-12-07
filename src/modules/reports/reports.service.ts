@@ -1,4 +1,5 @@
 import { Injectable, Logger } from "@nestjs/common";
+import { lineBaseQuantity, POSTED_STATUS_VALUES } from "../inventory/stock-ledger.helper";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { ReportFiltersDto } from "./dto/report-filters.dto";
 
@@ -283,8 +284,10 @@ export class ReportsService {
     );
     const dateRange = this.parseDateRange(filters.startDate, filters.endDate);
 
+    // Only posted sales are revenue (audit RPT-01 / SAL-08)
     const salesWhere: any = {
       deletedAt: null,
+      status: { in: POSTED_STATUS_VALUES },
       ...(dateRange && { saleDate: dateRange }),
       ...(filters.branchId && { branchId: filters.branchId }),
       ...(filters.warehouseId && { warehouseId: filters.warehouseId }),
@@ -296,103 +299,99 @@ export class ReportsService {
       ...(filters.branchId && { branchId: filters.branchId }),
     };
 
-    // Aggregate sales and expenses
-    const [salesAgg, expensesAgg, totalSalesRecords] = await Promise.all([
-      this.prisma.sale.aggregate({
+    const [allSales, expensesAgg] = await Promise.all([
+      this.prisma.sale.findMany({
         where: salesWhere,
-        _count: { id: true },
-        _sum: {
-          subTotal: true,
-          grandTotal: true,
-          taxTotal: true,
-          discountTotal: true,
+        orderBy: { saleDate: "desc" },
+        include: {
+          customer: { select: { name: true } },
+          items: {
+            where: { deletedAt: null },
+            include: {
+              productUnit: true,
+              product: { include: { prices: true } },
+            },
+          },
+          returns: {
+            where: { deletedAt: null },
+            include: { items: { where: { deletedAt: null } } },
+          },
         },
       }),
       this.prisma.expense.aggregate({
         where: expenseWhere,
         _sum: { amount: true },
       }),
-      this.prisma.sale.count({ where: salesWhere }),
     ]);
 
-    // Fetch paginated sales with items and products to calculate COGS & profit
-    const sales = await this.prisma.sale.findMany({
-      where: salesWhere,
-      skip,
-      take: limit,
-      orderBy: { saleDate: "desc" },
-      include: {
-        customer: { select: { name: true } },
-        items: {
-          include: {
-            productUnit: true,
-            product: {
-              include: {
-                prices: true,
-              },
-            },
-          },
-        },
-      },
-    });
+    // Legacy estimate for lines sold before cost was stored on the line
+    const estimateLineCost = (item: any): number => {
+      const qty = this.toNumber(item.quantity, 4);
+      const purchasePrice =
+        item.product?.averageCost ||
+        item.product?.purchasePrice ||
+        item.product?.prices?.find((p: any) => p.priceType === "PURCHASE")?.price;
+      let unitCost = purchasePrice
+        ? this.toNumber(purchasePrice)
+        : this.toNumber(item.unitPrice) * 0.7;
+      if (item.productUnit && item.productUnit.conversionFactor) {
+        const factor = Number(item.productUnit.conversionFactor);
+        if (factor > 0 && factor !== 1) unitCost = unitCost * factor;
+      }
+      return qty * unitCost;
+    };
+    // Stored cost of goods (baseQuantity x average cost at the time of sale) when available
+    const lineCost = (item: any): number =>
+      item.costAmount !== null && item.costAmount !== undefined ? Number(item.costAmount) : estimateLineCost(item);
 
-    // Calculate item costs and profit
-    const formattedData = sales.map((sale) => {
-      const revenue = this.toNumber(sale.grandTotal);
-      let estimatedCost = 0;
+    let estimatedLines = 0;
+    const rows = allSales.map((sale: any) => {
+      // Revenue excludes tax collected for the government
+      const gross = this.toNumber(sale.grandTotal);
+      const tax = this.toNumber(sale.taxTotal);
+      let cost = 0;
+      const costPerBase = new Map<string, { cost: number; base: number }>();
+      for (const item of sale.items) {
+        if (item.costAmount === null || item.costAmount === undefined) estimatedLines++;
+        const c = lineCost(item);
+        cost += c;
+        const k = item.productId.toString();
+        const e = costPerBase.get(k) || { cost: 0, base: 0 };
+        e.cost += c;
+        e.base += lineBaseQuantity(item);
+        costPerBase.set(k, e);
+      }
 
-      sale.items.forEach((item) => {
-        const qty = this.toNumber(item.quantity, 4);
-        const purchasePrice =
-          item.product?.purchasePrice ||
-          item.product?.prices?.find((p) => p.priceType === "PURCHASE")?.price;
-        let unitCost = purchasePrice
-          ? this.toNumber(purchasePrice)
-          : this.toNumber(item.unitPrice) * 0.7;
-
-        // Apply conversion factor if sold in sub-unit (e.g. 1 Box = 10 Pcs -> unitCost for Pcs = BoxCost / 10)
-        if (item.productUnit && item.productUnit.conversionFactor) {
-          const factor = Number(item.productUnit.conversionFactor);
-          if (factor > 0 && factor !== 1) {
-            unitCost = unitCost * factor;
-          }
-        } else if (item.product?.conversionRate && Number(item.product.conversionRate) > 1) {
-          if (
-            item.productUnitId &&
-            item.product.defaultSalesUnitId &&
-            String(item.productUnitId) === String(item.product.defaultSalesUnitId)
-          ) {
-            unitCost = unitCost / Number(item.product.conversionRate);
-          }
+      // Returns reduce both revenue (net of their tax) and cost of goods
+      let returnedRevenue = 0;
+      let returnedCost = 0;
+      for (const r of sale.returns || []) {
+        returnedRevenue += this.toNumber(r.totalAmount) - this.toNumber(r.taxTotal);
+        for (const ri of r.items || []) {
+          const e = costPerBase.get(ri.productId.toString());
+          if (e && e.base > 0) returnedCost += (e.cost / e.base) * lineBaseQuantity(ri);
         }
-        estimatedCost += qty * unitCost;
-      });
+      }
 
+      const revenue = Number((gross - tax - returnedRevenue).toFixed(2));
+      const estimatedCost = Number((cost - returnedCost).toFixed(2));
       const grossProfit = Number((revenue - estimatedCost).toFixed(2));
-      const margin =
-        revenue > 0 ? Number(((grossProfit / revenue) * 100).toFixed(2)) : 0;
-
       return {
         id: sale.id,
         invoiceNumber: sale.invoiceNumber,
         saleDate: sale.saleDate,
         customerName: sale.customer?.name || "Walk-in",
         revenue,
-        estimatedCost: Number(estimatedCost.toFixed(2)),
+        taxCollected: tax,
+        returns: Number(returnedRevenue.toFixed(2)),
+        estimatedCost,
         grossProfit,
-        profitMargin: margin,
+        profitMargin: revenue > 0 ? Number(((grossProfit / revenue) * 100).toFixed(2)) : 0,
       };
     });
 
-    const totalRevenue = this.toNumber(salesAgg._sum.grandTotal);
-    // Approximate overall COGS from paginated sample ratio or items
-    const sampleRevenue = formattedData.reduce((acc, s) => acc + s.revenue, 0);
-    const sampleCost = formattedData.reduce(
-      (acc, s) => acc + s.estimatedCost,
-      0,
-    );
-    const costRatio = sampleRevenue > 0 ? sampleCost / sampleRevenue : 0.7;
-    const totalCOGS = Number((totalRevenue * costRatio).toFixed(2));
+    const totalRevenue = Number(rows.reduce((a, r) => a + r.revenue, 0).toFixed(2));
+    const totalCOGS = Number(rows.reduce((a, r) => a + r.estimatedCost, 0).toFixed(2));
     const grossProfit = Number((totalRevenue - totalCOGS).toFixed(2));
     const totalExpenses = this.toNumber(expensesAgg._sum.amount);
     const netProfit = Number((grossProfit - totalExpenses).toFixed(2));
@@ -400,7 +399,10 @@ export class ReportsService {
     return {
       summary: {
         totalRevenue,
+        taxCollected: Number(rows.reduce((a, r) => a + r.taxCollected, 0).toFixed(2)),
+        totalReturns: Number(rows.reduce((a, r) => a + r.returns, 0).toFixed(2)),
         costOfGoodsSold: totalCOGS,
+        estimatedCostLines: estimatedLines,
         grossProfit,
         grossProfitMargin:
           totalRevenue > 0
@@ -416,10 +418,10 @@ export class ReportsService {
       pagination: {
         page,
         limit,
-        totalPages: Math.ceil(totalSalesRecords / limit),
-        totalRecords: totalSalesRecords,
+        totalPages: Math.ceil(rows.length / limit),
+        totalRecords: rows.length,
       },
-      data: formattedData,
+      data: rows.slice(skip, skip + limit),
     };
   }
 

@@ -7,6 +7,7 @@ import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.se
 import { AddStockDto } from "./dto/add-stock.dto";
 import { AdjustStockDto, StockAdjustmentType } from "./dto/adjust-stock.dto";
 import { QueryStockDto } from "./dto/query-stock.dto";
+import { applyStockDelta, updateAverageCost } from "./stock-ledger.helper";
 
 @Injectable()
 export class InventoryService {
@@ -185,7 +186,17 @@ export class InventoryService {
     return stockData.summary;
   }
 
-  async addStock(dto: AddStockDto) {
+  /** Warehouse for a manual movement: a sent id must exist (audit STK-04/SAL-05). */
+  private async resolveAdjustWarehouse(warehouseId?: string | number): Promise<number> {
+    if (warehouseId !== undefined && warehouseId !== null && String(warehouseId) !== "") {
+      const wh = await this.prisma.warehouse.findUnique({ where: { id: Number(warehouseId) } });
+      if (!wh || (wh as any).deletedAt) throw new BadRequestException(`Warehouse ${warehouseId} not found`);
+      return wh.id;
+    }
+    return this.getOrCreateDefaultWarehouse();
+  }
+
+  async addStock(dto: AddStockDto, userId?: number | null) {
     const productId = BigInt(dto.productId);
     const product = await this.prisma.product.findUnique({
       where: { id: productId },
@@ -196,9 +207,7 @@ export class InventoryService {
       throw new NotFoundException(`Product with ID ${dto.productId} not found`);
     }
 
-    const warehouseId = dto.warehouseId
-      ? Number(dto.warehouseId)
-      : await this.getOrCreateDefaultWarehouse();
+    const warehouseId = await this.resolveAdjustWarehouse(dto.warehouseId);
 
     const qtyToAdd = Number(dto.quantity);
     if (isNaN(qtyToAdd) || qtyToAdd <= 0) {
@@ -206,49 +215,27 @@ export class InventoryService {
     }
 
     return await this.prisma.$transaction(async (tx) => {
-      // Find or create stock balance for product & warehouse
-      const existingBalance = await tx.stockBalance.findFirst({
-        where: {
-          productId,
-          warehouseId,
-        },
-      });
-
-      let updatedBalance;
+      const existingBalance = await tx.stockBalance.findFirst({ where: { productId, warehouseId } });
       const prevQty = existingBalance ? Number(existingBalance.quantity) : 0;
-      const newQty = prevQty + qtyToAdd;
 
-      if (existingBalance) {
-        updatedBalance = await tx.stockBalance.update({
-          where: { id: existingBalance.id },
-          data: {
-            quantity: newQty,
-            version: { increment: 1 },
-          },
-        });
-      } else {
-        updatedBalance = await tx.stockBalance.create({
-          data: {
-            productId,
-            warehouseId,
-            quantity: newQty,
-            status: "ACTIVE",
-          },
-        });
+      // Average cost first (needs the quantity on hand before the stock-in)
+      if (dto.unitCost !== undefined && Number(dto.unitCost) > 0) {
+        await updateAverageCost(tx, productId, qtyToAdd, qtyToAdd * Number(dto.unitCost));
       }
 
-      // Record Stock Transaction
-      const refId =
-        dto.reference ||
-        dto.reason ||
-        `STK-IN-${Date.now()}`;
+      // Atomic increment - no read-modify-write (audit STK-02)
+      await applyStockDelta(tx, { productId, warehouseId, delta: qtyToAdd });
 
+      const refId = dto.reference || dto.reason || `STK-IN-${Date.now()}`;
       const stockTx = await tx.stockTransaction.create({
         data: {
           productId,
           warehouseId,
           transactionType: "ADD_STOCK",
           referenceId: refId,
+          userId: userId ?? null,
+          reason: dto.reason || null,
+          notes: dto.notes || null,
           unitId: product.baseUnitId,
           unitQuantity: qtyToAdd,
           baseQuantity: qtyToAdd,
@@ -256,25 +243,14 @@ export class InventoryService {
         },
       });
 
-      // Update unit purchase price if supplied
-      if (dto.unitCost !== undefined && Number(dto.unitCost) > 0) {
-        await tx.product.update({
-          where: { id: productId },
-          data: {
-            purchasePrice: Number(dto.unitCost),
-            version: { increment: 1 },
-            updatedAt: new Date(),
-          },
-        });
-      } else {
-        await tx.product.update({
-          where: { id: productId },
-          data: {
-            version: { increment: 1 },
-            updatedAt: new Date(),
-          },
-        });
-      }
+      await tx.product.update({
+        where: { id: productId },
+        data: {
+          ...(dto.unitCost !== undefined && Number(dto.unitCost) > 0 ? { purchasePrice: Number(dto.unitCost) } : {}),
+          version: { increment: 1 },
+          updatedAt: new Date(),
+        },
+      });
 
       return {
         success: true,
@@ -283,14 +259,14 @@ export class InventoryService {
         warehouseId,
         previousStock: prevQty,
         quantityAdded: qtyToAdd,
-        newStock: newQty,
+        newStock: Number((prevQty + qtyToAdd).toFixed(4)),
         transactionId: stockTx.id.toString(),
         referenceId: refId,
       };
     });
   }
 
-  async adjustStock(dto: AdjustStockDto) {
+  async adjustStock(dto: AdjustStockDto, userId?: number | null) {
     const productId = BigInt(dto.productId);
     const product = await this.prisma.product.findUnique({
       where: { id: productId },
@@ -301,54 +277,68 @@ export class InventoryService {
       throw new NotFoundException(`Product with ID ${dto.productId} not found`);
     }
 
-    const warehouseId = dto.warehouseId
-      ? Number(dto.warehouseId)
-      : await this.getOrCreateDefaultWarehouse();
+    const warehouseId = await this.resolveAdjustWarehouse(dto.warehouseId);
 
     const inputQty = Number(dto.quantity);
     if (isNaN(inputQty) || inputQty < 0) {
       throw new BadRequestException("Quantity must be a valid positive number");
     }
 
+    // Idempotency (audit STK-01): a retried adjustment with the same key is applied only once
+    const clientRequestId = dto.clientRequestId ? String(dto.clientRequestId).trim() : null;
+    const duplicateResult = async () => {
+      const prior = await this.prisma.stockTransaction.findUnique({ where: { clientRequestId: clientRequestId! } });
+      if (!prior) return null;
+      return {
+        success: true,
+        duplicate: true,
+        productId: prior.productId.toString(),
+        productName: product.name,
+        warehouseId: prior.warehouseId,
+        adjustmentType: dto.adjustmentType,
+        delta: Number(prior.baseQuantity),
+        previousStock: null as number | null,
+        newStock: null as number | null,
+        transactionId: prior.id.toString(),
+        referenceId: prior.referenceId,
+      };
+    };
+    if (clientRequestId) {
+      const dup = await duplicateResult();
+      if (dup) return dup;
+    }
+
+    try {
     return await this.prisma.$transaction(async (tx) => {
-      const existingBalance = await tx.stockBalance.findFirst({
-        where: {
-          productId,
-          warehouseId,
-        },
-      });
-
+      // A recount (SET) must not race with sales: lock the balance row first (audit STK-02)
+      if (dto.adjustmentType === StockAdjustmentType.SET && typeof (tx as any).$queryRaw === "function") {
+        await (tx as any).$queryRaw`SELECT id FROM StockBalance WHERE productId = ${productId} AND warehouseId = ${warehouseId} FOR UPDATE`;
+      }
+      const existingBalance = await tx.stockBalance.findFirst({ where: { productId, warehouseId } });
       const currentQty = existingBalance ? Number(existingBalance.quantity) : 0;
-      let newQty = currentQty;
 
+      let delta = 0;
       if (dto.adjustmentType === StockAdjustmentType.ADD) {
-        newQty = currentQty + inputQty;
+        delta = inputQty;
       } else if (dto.adjustmentType === StockAdjustmentType.SUBTRACT) {
-        newQty = Math.max(0, currentQty - inputQty);
+        // No silent clamp to zero: removing more than is on hand is an error (audit STK-03)
+        if (inputQty > currentQty + 0.00001) {
+          throw new BadRequestException(
+            `Cannot subtract ${inputQty}: only ${currentQty} in stock. Use a recount (SET) if the count is wrong.`,
+          );
+        }
+        delta = -inputQty;
       } else if (dto.adjustmentType === StockAdjustmentType.SET) {
-        newQty = inputQty;
+        delta = inputQty - currentQty;
       }
+      delta = Number(delta.toFixed(4));
 
-      const delta = newQty - currentQty;
-
-      if (existingBalance) {
-        await tx.stockBalance.update({
-          where: { id: existingBalance.id },
-          data: {
-            quantity: newQty,
-            version: { increment: 1 },
-          },
-        });
-      } else {
-        await tx.stockBalance.create({
-          data: {
-            productId,
-            warehouseId,
-            quantity: newQty,
-            status: "ACTIVE",
-          },
-        });
-      }
+      await applyStockDelta(tx, {
+        productId,
+        warehouseId,
+        delta,
+        strict: dto.adjustmentType === StockAdjustmentType.SUBTRACT,
+      });
 
       const txType =
         dto.adjustmentType === StockAdjustmentType.SUBTRACT
@@ -365,6 +355,10 @@ export class InventoryService {
           warehouseId,
           transactionType: txType,
           referenceId: refId,
+          clientRequestId,
+          userId: userId ?? null,
+          reason: dto.reason || null,
+          notes: dto.notes || null,
           unitId: product.baseUnitId,
           unitQuantity: Math.abs(delta),
           baseQuantity: delta,
@@ -388,11 +382,18 @@ export class InventoryService {
         adjustmentType: dto.adjustmentType,
         previousStock: currentQty,
         delta,
-        newStock: newQty,
+        newStock: Number((currentQty + delta).toFixed(4)),
         transactionId: stockTx.id.toString(),
         referenceId: refId,
       };
     });
+    } catch (err: any) {
+      if (clientRequestId && err?.code === "P2002") {
+        const dup = await duplicateResult();
+        if (dup) return dup;
+      }
+      throw err;
+    }
   }
 
   async getTransactions(query: {

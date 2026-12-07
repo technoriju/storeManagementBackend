@@ -19,6 +19,8 @@ export const PERMISSIONS_CATALOG = [
   // Sales & POS
   { action: 'sales:view', description: 'View sales history, receipts, and order lists', module: 'Sales' },
   { action: 'pos:create', description: 'Access Point of Sale and create sales transactions', module: 'Sales' },
+  { action: 'sales:edit', description: 'Edit saved sales invoices', module: 'Sales' },
+  { action: 'sales:delete', description: 'Delete sales invoices (stock and payments are reversed)', module: 'Sales' },
   { action: 'invoices:view', description: 'View and print sales invoices', module: 'Sales' },
   { action: 'sales:return', description: 'Process customer sales returns and credit notes', module: 'Sales' },
   { action: 'quotations:view', description: 'View and manage price quotations/estimates', module: 'Sales' },
@@ -27,11 +29,14 @@ export const PERMISSIONS_CATALOG = [
   // Purchases
   { action: 'purchases:view', description: 'View purchase orders and vendor bills', module: 'Purchases' },
   { action: 'purchases:create', description: 'Create purchases and receive goods', module: 'Purchases' },
+  { action: 'purchases:edit', description: 'Edit saved purchase bills', module: 'Purchases' },
+  { action: 'purchases:delete', description: 'Delete purchase bills (stock and payments are reversed)', module: 'Purchases' },
   { action: 'purchase_orders:manage', description: 'Create and manage purchase orders', module: 'Purchases' },
   { action: 'purchases:return', description: 'Process debit notes and purchase returns', module: 'Purchases' },
 
   // Finance & Banking
   { action: 'finance:view', description: 'View financial overview and accounts', module: 'Finance' },
+  { action: 'payments:manage', description: 'Record, edit and delete customer / supplier payments', module: 'Finance' },
   { action: 'expenses:manage', description: 'Record, edit, and approve expenses', module: 'Finance' },
   { action: 'income:manage', description: 'Record and track additional income', module: 'Finance' },
   { action: 'banking:manage', description: 'Manage bank accounts, transfers, and balances', module: 'Finance' },
@@ -50,6 +55,8 @@ export const PERMISSIONS_CATALOG = [
   // Customers & Suppliers
   { action: 'customers:manage', description: 'Create, update, and manage customer records', module: 'Parties' },
   { action: 'suppliers:manage', description: 'Create, update, and manage supplier accounts', module: 'Parties' },
+  { action: 'customers:adjust_balance', description: "Change a customer's previous balance (creates an adjustment entry)", module: 'Parties' },
+  { action: 'suppliers:adjust_balance', description: "Change a supplier's previous balance (creates an adjustment entry)", module: 'Parties' },
 
   // Reports
   { action: 'reports:view', description: 'Access business reports and summaries', module: 'Reports' },
@@ -99,16 +106,19 @@ export const DEFAULT_ROLES = [
       'barcode:print',
       'sales:view',
       'pos:create',
+      'sales:edit',
       'invoices:view',
       'sales:return',
       'quotations:view',
       'discounts:apply',
       'purchases:view',
       'purchases:create',
+      'purchases:edit',
       'purchase_orders:manage',
       'purchases:return',
       'customers:manage',
       'suppliers:manage',
+      'payments:manage',
       'reports:view',
       'reports:export',
     ],
@@ -122,6 +132,7 @@ export const DEFAULT_ROLES = [
       'sales:view',
       'invoices:view',
       'customers:manage',
+      'payments:manage',
     ],
   },
   {
@@ -133,6 +144,7 @@ export const DEFAULT_ROLES = [
       'expenses:manage',
       'income:manage',
       'banking:manage',
+      'payments:manage',
       'reports:financial',
       'reports:view',
       'reports:export',
