@@ -195,6 +195,8 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       };
 
       mockPrisma.purchase.findFirst.mockResolvedValue(existingPurchase);
+      // re-read inside the transaction after the row lock
+      mockTx.purchase.findFirst.mockResolvedValueOnce(existingPurchase);
       mockTx.product.findUnique.mockResolvedValue({
         id: 10n,
         baseUnitId: 1,

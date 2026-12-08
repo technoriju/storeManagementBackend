@@ -18,6 +18,8 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
     sale: {
       update: jest.fn(),
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      // re-read inside the transaction after the row lock: same stored sale
+      findFirst: (...args: any[]) => mockPrisma.sale.findFirst(...args),
     },
     saleReturn: {
       findMany: jest.fn().mockResolvedValue([]),

@@ -129,8 +129,9 @@ export async function resolveWarehouseId(
 // ---------------------------------------------------------------------------
 // Units (audit SAL-04)
 //
-// Stock is held in the SMALL unit (e.g. Packet). A line sold or bought in the base/large unit
-// (e.g. Box of 90) moves quantity x product.conversionRate; a small-unit line moves quantity x 1.
+// Stock is held in the BASE unit (e.g. Box), as entered by Add Stock / Recount and shown by the
+// app. A base-unit line moves quantity x 1; a sub-unit line (e.g. Packet, 90 per Box) moves
+// quantity / product.conversionRate (4 decimals).
 // The product's conversionRate on the server is authoritative - the client value is ignored.
 // Every new document line stores the exact `baseQuantity` it moved, so reversals and returns
 // undo exactly that amount. Legacy rows (baseQuantity = null) fall back to the old formula.
@@ -151,7 +152,7 @@ export function productConversionRate(product: any): number {
 }
 
 /**
- * Resolve how much stock (small unit) a document line moves. Never creates ProductUnit rows.
+ * Resolve how much stock (base unit) a document line moves. Never creates ProductUnit rows.
  * Throws BadRequestException when the line references a unit of another product.
  */
 export function resolveLineUnit(product: any, item: any): ResolvedLineUnit {
@@ -160,10 +161,9 @@ export function resolveLineUnit(product: any, item: any): ResolvedLineUnit {
     (u: any) => !u.deletedAt,
   );
   const baseUnitId: number = product?.baseUnitId ?? 1;
-  const subUnitId: number | null =
-    product?.subUnitId && product.subUnitId !== baseUnitId
-      ? product.subUnitId
-      : null;
+  // product.subUnitId points to the SubUnit table, not Unit: a ProductUnit is the sub unit
+  // when its unit is not the base unit.
+  const isBasePu = (u: any) => u.unitId === baseUnitId;
 
   let pu: any = null;
   if (
@@ -184,16 +184,20 @@ export function resolveLineUnit(product: any, item: any): ResolvedLineUnit {
   if (item?.unitType === "base" || item?.unitType === "sub") {
     unitType = item.unitType;
   } else if (pu) {
-    unitType = subUnitId !== null && pu.unitId === subUnitId ? "sub" : "base";
+    unitType = isBasePu(pu) ? "base" : "sub";
   } else {
     unitType = "base";
   }
 
-  const factor = unitType === "base" ? cr : 1;
+  const factor = unitType === "base" ? 1 : 1 / cr;
+  // A unit id that contradicts the unit type (the app sends the Box unit with unitType "sub")
+  // is replaced by the product's unit of that type, so the line records the unit it was sold in.
+  if (pu && isBasePu(pu) !== (unitType === "base")) pu = null;
   if (!pu) {
-    const targetUnitId =
-      unitType === "sub" ? (subUnitId ?? baseUnitId) : baseUnitId;
-    pu = units.find((u) => u.unitId === targetUnitId) || null;
+    pu =
+      (unitType === "sub" ? units.find((u) => !isBasePu(u)) : null) ||
+      units.find(isBasePu) ||
+      null;
   }
 
   const qty = Number(item?.quantity);
@@ -202,13 +206,11 @@ export function resolveLineUnit(product: any, item: any): ResolvedLineUnit {
 
   return {
     productUnitId: pu ? BigInt(pu.id) : null,
-    unitId:
-      pu?.unitId ??
-      (unitType === "sub" ? (subUnitId ?? baseUnitId) : baseUnitId),
+    unitId: pu?.unitId ?? baseUnitId,
     unitType,
     conversionRate: cr,
     factor,
-    baseQuantity: round4(qty * factor),
+    baseQuantity: round4(unitType === "base" ? qty : qty / cr),
   };
 }
 
@@ -216,6 +218,9 @@ export function resolveLineUnit(product: any, item: any): ResolvedLineUnit {
 export function lineBaseQuantity(item: any): number {
   if (item?.baseQuantity !== undefined && item?.baseQuantity !== null)
     return Number(item.baseQuantity);
+  // Legacy sub-unit lines often reference the base ProductUnit (factor 1): use the line's own rate
+  if (item?.unitType === "sub" && Number(item?.conversionRate) > 0)
+    return round4(Number(item?.quantity || 0) / Number(item.conversionRate));
   const f = item?.productUnit?.conversionFactor
     ? Number(item.productUnit.conversionFactor)
     : 1;
@@ -269,6 +274,25 @@ export const POSTED_STATUS_VALUES = [
  * Warehouse for a new document (audit SAL-05): an id that was sent must exist and be active;
  * when none was sent the first active warehouse is used (null if none exists).
  */
+/**
+ * Locks one Sale / Purchase row (SELECT ... FOR UPDATE) for the rest of the transaction, then
+ * loads it. Run it first in the transaction so the load sees what a concurrent writer committed.
+ */
+export async function lockAndReload<T>(
+  tx: any,
+  table: "Sale" | "Purchase",
+  id: bigint,
+  load: () => Promise<T>,
+): Promise<T> {
+  if (typeof tx.$queryRawUnsafe === "function") {
+    await tx.$queryRawUnsafe(
+      `SELECT id FROM \`${table}\` WHERE id = ? FOR UPDATE`,
+      id,
+    );
+  }
+  return load();
+}
+
 export async function requireWarehouseId(
   tx: any,
   requested?: number | string | null,

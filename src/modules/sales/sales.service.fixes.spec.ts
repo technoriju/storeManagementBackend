@@ -28,6 +28,8 @@ describe("SalesService - audit regression tests", () => {
       create: jest.fn(),
       update: jest.fn(),
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      // re-read inside the transaction after the row lock: same stored sale
+      findFirst: (...args: any[]) => prisma.sale.findFirst(...args),
     },
     saleReturn: { findMany: jest.fn().mockResolvedValue([]) },
     saleItem: {
@@ -176,7 +178,7 @@ describe("SalesService - audit regression tests", () => {
       ).resolves.toBeDefined();
     });
 
-    describe("SAL-04: stock is counted in the small unit", () => {
+    describe("SAL-04: stock is counted in the base unit", () => {
       const boxOf12 = () =>
         tx.product.findUnique.mockResolvedValue({
           id: 10n,
@@ -189,7 +191,7 @@ describe("SalesService - audit regression tests", () => {
           ],
         });
 
-      it("a Box line (unitType base) deducts quantity x conversionRate and stores it on the line", async () => {
+      it("a Box line (unitType base) deducts the quantity itself (Boxes) and stores it on the line", async () => {
         boxOf12();
         tx.sale.create.mockResolvedValue({
           id: 1n,
@@ -214,17 +216,17 @@ describe("SalesService - audit regression tests", () => {
         );
         expect(tx.stockBalance.updateMany).toHaveBeenCalledWith({
           where: { productId: 10n, warehouseId: 1 },
-          data: { quantity: { increment: -24 } },
+          data: { quantity: { increment: -2 } },
         });
         const line = tx.sale.create.mock.calls[0][0].data.items.create[0];
         expect(line).toMatchObject({
-          baseQuantity: 24,
+          baseQuantity: 2,
           unitType: "base",
           conversionRate: 12,
         });
       });
 
-      it("a Packet line (unitType sub) deducts the quantity itself, not boxes", async () => {
+      it("a Packet line (unitType sub) deducts quantity / conversionRate Boxes", async () => {
         boxOf12();
         tx.sale.create.mockResolvedValue({
           id: 1n,
@@ -233,14 +235,14 @@ describe("SalesService - audit regression tests", () => {
         });
         await service.create(
           createDto("Completed", {
-            subTotal: 50,
-            grandTotal: 50,
+            subTotal: 60,
+            grandTotal: 60,
             items: [
               {
                 productId: "10",
-                quantity: 5,
+                quantity: 6,
                 unitPrice: 10,
-                total: 50,
+                total: 60,
                 unitType: "sub",
               },
             ],
@@ -248,7 +250,7 @@ describe("SalesService - audit regression tests", () => {
         );
         expect(tx.stockBalance.updateMany).toHaveBeenCalledWith({
           where: { productId: 10n, warehouseId: 1 },
-          data: { quantity: { increment: -5 } },
+          data: { quantity: { increment: -0.5 } },
         });
       });
     });

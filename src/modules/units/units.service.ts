@@ -79,6 +79,23 @@ export class UnitsService {
       throw new NotFoundException(`Unit with ID ${id} not found`);
     }
 
+    // A unit still used by products cannot be deleted: their bills and forms would lose the unit name
+    const inUse = await this.prisma.product.count({
+      where: {
+        deletedAt: null,
+        OR: [
+          { baseUnitId: id },
+          { subUnitId: id },
+          { productUnits: { some: { unitId: id, deletedAt: null } } },
+        ],
+      },
+    });
+    if (inUse > 0) {
+      throw new ConflictException(
+        `Unit "${item.name}" is used by ${inUse} product(s). Change their unit first.`,
+      );
+    }
+
     return this.prisma.unit.update({
       where: { id },
       data: {

@@ -12,7 +12,7 @@ const EPS = 0.0001;
  *
  * - Quantity: never more than sold/bought minus already returned (stock units).
  * - Unit: a line returned in the same unit as the original line uses that line's exact factor;
- *   otherwise the small-unit rule (base = x conversionRate, sub = x 1).
+ *   otherwise the base-unit rule (base = x 1, sub = / conversionRate).
  * - Value: a line's total may not exceed the original net value of the same stock quantity,
  *   and the return total may not exceed the sum of its lines.
  */

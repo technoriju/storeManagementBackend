@@ -15,6 +15,7 @@ import {
   isStockedStatus,
   attachProductUnits,
   lineBaseQuantity,
+  lockAndReload,
   normalizeStatus,
   requireWarehouseId,
   resolveLineUnit,
@@ -105,7 +106,7 @@ export class SalesService {
     let created: any;
     try {
       created = await this.prisma.$transaction(async (tx) => {
-        // 1. Resolve units: stock is held in the small unit (audit SAL-04)
+        // 1. Resolve units: stock is held in the base unit (audit SAL-04)
         const resolvedItems: any[] = [];
         for (const item of items) {
           const prodId = BigInt(item.productId);
@@ -717,6 +718,24 @@ export class SalesService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      // Two updates of the same sale at once (the app's direct request and its sync retry) both
+      // read the old status before either committed, so both took stock. Lock the row and read
+      // the stored sale again: the second update then sees the first one's result.
+      const existing: any = await lockAndReload(tx, "Sale", targetSaleId, () =>
+        tx.sale.findFirst({
+          where: { id: targetSaleId, deletedAt: null },
+          include: {
+            items: {
+              where: { deletedAt: null },
+              include: {
+                productUnit: true,
+              },
+            },
+          },
+        }),
+      );
+      if (!existing) throw new NotFoundException("Sale not found");
+
       const resolvedWarehouseId: number | null =
         saleData.warehouseId !== undefined && saleData.warehouseId !== null
           ? await requireWarehouseId(tx, saleData.warehouseId)
