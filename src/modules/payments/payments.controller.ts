@@ -6,12 +6,14 @@ import {
   Patch,
   Param,
   Delete,
+  Query,
   UseGuards,
 } from "@nestjs/common";
 import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { PaymentsService } from "./payments.service";
 import { CreatePaymentDto } from "./dto/create-payment.dto";
 import { UpdatePaymentDto } from "./dto/update-payment.dto";
+import { QueryPaymentsDto } from "./dto/query-payments.dto";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
 import { PermissionsGuard } from "../auth/guards/permissions.guard";
 import { Permissions } from "../auth/decorators/permissions.decorator";
@@ -30,10 +32,13 @@ export class PaymentsController {
     return this.paymentsService.create(createPaymentDto);
   }
 
-  @ApiOperation({ summary: "Get all payments" })
+  @ApiOperation({
+    summary:
+      "Get all payments, optionally filtered by customer, supplier and payment date range",
+  })
   @Get()
-  findAll() {
-    return this.paymentsService.findAll();
+  findAll(@Query() query: QueryPaymentsDto) {
+    return this.paymentsService.findAll(query);
   }
 
   @ApiOperation({ summary: "Get a payment by id" })
