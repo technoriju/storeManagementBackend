@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException, ConflictException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+} from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateExpenseDto } from "./dto/create-expense.dto";
 import { UpdateExpenseDto } from "./dto/update-expense.dto";
@@ -123,16 +127,23 @@ export class ExpensesService {
       version: { increment: 1 },
     };
 
-    if (updateExpenseDto.amount !== undefined) updateData.amount = updateExpenseDto.amount;
-    if (updateExpenseDto.category !== undefined) updateData.category = updateExpenseDto.category;
-    if (updateExpenseDto.description !== undefined) updateData.description = updateExpenseDto.description;
-    if (updateExpenseDto.reference !== undefined) updateData.reference = updateExpenseDto.reference;
+    if (updateExpenseDto.amount !== undefined)
+      updateData.amount = updateExpenseDto.amount;
+    if (updateExpenseDto.category !== undefined)
+      updateData.category = updateExpenseDto.category;
+    if (updateExpenseDto.description !== undefined)
+      updateData.description = updateExpenseDto.description;
+    if (updateExpenseDto.reference !== undefined)
+      updateData.reference = updateExpenseDto.reference;
     if (updateExpenseDto.expenseDate !== undefined) {
       updateData.expenseDate = new Date(updateExpenseDto.expenseDate);
     }
-    if (updateExpenseDto.status !== undefined) updateData.status = updateExpenseDto.status;
-    if (updateExpenseDto.branchId !== undefined) updateData.branchId = updateExpenseDto.branchId;
-    if (updateExpenseDto.userId !== undefined) updateData.userId = updateExpenseDto.userId;
+    if (updateExpenseDto.status !== undefined)
+      updateData.status = updateExpenseDto.status;
+    if (updateExpenseDto.branchId !== undefined)
+      updateData.branchId = updateExpenseDto.branchId;
+    if (updateExpenseDto.userId !== undefined)
+      updateData.userId = updateExpenseDto.userId;
 
     return this.prisma.expense.update({
       where: { id: BigInt(id) },
@@ -208,7 +219,9 @@ export class ExpensesService {
       where: { name: dto.name, deletedAt: null },
     });
     if (existing) {
-      throw new ConflictException(`Expense Category "${dto.name}" already exists`);
+      throw new ConflictException(
+        `Expense Category "${dto.name}" already exists`,
+      );
     }
 
     return this.prisma.expenseCategory.create({
@@ -229,7 +242,9 @@ export class ExpensesService {
         where: { name: dto.name, id: { not: id }, deletedAt: null },
       });
       if (existing) {
-        throw new ConflictException(`Expense Category "${dto.name}" already exists`);
+        throw new ConflictException(
+          `Expense Category "${dto.name}" already exists`,
+        );
       }
     }
 

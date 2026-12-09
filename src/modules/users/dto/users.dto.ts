@@ -11,12 +11,18 @@ import {
 import { Type } from "class-transformer";
 
 export class CreateUserDto {
-  @ApiProperty({ example: "john_doe", description: "Unique username for login" })
+  @ApiProperty({
+    example: "john_doe",
+    description: "Unique username for login",
+  })
   @IsString()
   @IsNotEmpty()
   username: string;
 
-  @ApiProperty({ example: "Secret123!", description: "Plain text password (will be hashed)" })
+  @ApiProperty({
+    example: "Secret123!",
+    description: "Plain text password (will be hashed)",
+  })
   @IsString()
   @MinLength(6)
   password: string;

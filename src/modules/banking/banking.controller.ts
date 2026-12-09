@@ -16,10 +16,12 @@ import { CreateBankAccountDto } from "./dto/create-bank-account.dto";
 import { UpdateBankAccountDto } from "./dto/update-bank-account.dto";
 import { CreateMoneyTransferDto } from "./dto/create-money-transfer.dto";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../auth/guards/permissions.guard";
+import { Permissions } from "../auth/decorators/permissions.decorator";
 
 @ApiTags("Banking & Accounts")
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("banking")
 export class BankingController {
   constructor(private readonly bankingService: BankingService) {}
@@ -35,6 +37,7 @@ export class BankingController {
   }
 
   @ApiOperation({ summary: "Create a bank or cash account" })
+  @Permissions("banking:manage")
   @Post("accounts")
   createAccount(@Body() dto: CreateBankAccountDto) {
     return this.bankingService.createAccount(dto);
@@ -47,27 +50,25 @@ export class BankingController {
   }
 
   @ApiOperation({ summary: "Update bank or cash account" })
+  @Permissions("banking:manage")
   @Patch("accounts/:id")
   @Put("accounts/:id")
-  updateAccount(
-    @Param("id") id: string,
-    @Body() dto: UpdateBankAccountDto,
-  ) {
+  updateAccount(@Param("id") id: string, @Body() dto: UpdateBankAccountDto) {
     return this.bankingService.updateAccount(+id, dto);
   }
 
   @ApiOperation({ summary: "Delete bank or cash account" })
+  @Permissions("banking:manage")
   @Delete("accounts/:id")
   removeAccount(@Param("id") id: string) {
     return this.bankingService.removeAccount(+id);
   }
 
-  @ApiOperation({ summary: "Get detailed account statement with running balance" })
+  @ApiOperation({
+    summary: "Get detailed account statement with running balance",
+  })
   @Get("accounts/:id/statement")
-  getAccountStatement(
-    @Param("id") id: string,
-    @Query() query?: any,
-  ) {
+  getAccountStatement(@Param("id") id: string, @Query() query?: any) {
     return this.bankingService.getAccountStatement(+id, query);
   }
 
@@ -82,12 +83,14 @@ export class BankingController {
   }
 
   @ApiOperation({ summary: "Create inter-account money transfer" })
+  @Permissions("banking:manage")
   @Post("transfers")
   createTransfer(@Body() dto: CreateMoneyTransferDto) {
     return this.bankingService.createTransfer(dto);
   }
 
   @ApiOperation({ summary: "Delete or reverse money transfer" })
+  @Permissions("banking:manage")
   @Delete("transfers/:id")
   removeTransfer(@Param("id") id: string) {
     return this.bankingService.removeTransfer(id);

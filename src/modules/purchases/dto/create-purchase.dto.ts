@@ -1,6 +1,14 @@
-import { IsString, IsInt, IsOptional, IsDateString, IsNumber, IsArray, ValidateNested } from 'class-validator';
-import { Type } from 'class-transformer';
-import { IsNumericId } from '../../../common/validators/is-numeric-id.validator';
+import {
+  IsString,
+  IsInt,
+  IsOptional,
+  IsDateString,
+  IsNumber,
+  IsArray,
+  ValidateNested,
+} from "class-validator";
+import { Type } from "class-transformer";
+import { IsNumericId } from "../../../common/validators/is-numeric-id.validator";
 
 export class PurchaseItemDto {
   @IsNumericId()
@@ -83,6 +91,10 @@ export class CreatePurchaseDto {
   @IsNumber()
   grandTotal: number;
 
+  @IsOptional()
+  @IsNumber()
+  shipping?: number;
+
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => PurchaseItemDto)
@@ -131,4 +143,3 @@ export class CreatePurchaseDto {
   @IsString()
   clientRequestId?: string;
 }
-

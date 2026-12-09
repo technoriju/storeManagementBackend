@@ -22,17 +22,32 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       create: jest.fn(),
       findMany: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    },
+    purchaseItem: {
+      findMany: jest.fn().mockResolvedValue([
+        {
+          productId: 10n,
+          productUnitId: 1n,
+          quantity: 10,
+          total: 1000,
+          productUnit: { id: 1n, unitId: 1, conversionFactor: 1 },
+        },
+      ]),
     },
     purchaseReturnItem: {
+      findMany: jest.fn().mockResolvedValue([]),
       updateMany: jest.fn(),
     },
     warehouse: {
       findFirst: jest.fn(),
     },
     stockBalance: {
+      findMany: jest.fn().mockResolvedValue([]),
       findUnique: jest.fn(),
       update: jest.fn(),
       create: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     stockTransaction: {
       create: jest.fn(),
@@ -46,6 +61,7 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
   const mockPrisma: any = {
     purchase: {
       findUnique: jest.fn(),
+      findFirst: jest.fn(),
     },
     purchaseReturn: {
       findFirst: jest.fn(),
@@ -80,14 +96,19 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
         paymentStatus: "Partial",
       };
 
-      mockPrisma.purchase.findUnique.mockResolvedValue(parentPurchase);
+      mockPrisma.purchase.findFirst.mockResolvedValue(parentPurchase);
+      mockTx.purchase.findUnique.mockResolvedValue(parentPurchase);
 
       mockTx.product.findUnique.mockResolvedValue({
         id: 10n,
         baseUnitId: 1,
         productUnits: [{ id: 1n, unitId: 1, conversionFactor: 1 }],
       });
-      mockTx.productUnit.findUnique.mockResolvedValue({ id: 1n, unitId: 1, conversionFactor: 1 });
+      mockTx.productUnit.findUnique.mockResolvedValue({
+        id: 1n,
+        unitId: 1,
+        conversionFactor: 1,
+      });
 
       const createdReturn = {
         id: 501n,
@@ -137,9 +158,9 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       await service.create(createDto);
 
       // Verify stock deducted: 20 - 3 = 17
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 17 },
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: -3 } },
       });
 
       // Verify stock transaction recorded
@@ -178,13 +199,13 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
     });
 
     it("should throw NotFoundException if parent purchase is not found", async () => {
-      mockPrisma.purchase.findUnique.mockResolvedValue(null);
+      mockPrisma.purchase.findFirst.mockResolvedValue(null);
       await expect(
         service.create({
           purchaseId: "999",
           returnDate: new Date().toISOString(),
           items: [],
-        } as any)
+        } as any),
       ).rejects.toThrow(NotFoundException);
     });
   });
@@ -218,9 +239,16 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       };
 
       mockPrisma.purchaseReturn.findFirst.mockResolvedValue(existingReturn);
-      mockTx.productUnit.findUnique.mockResolvedValue({ id: 1n, unitId: 1, conversionFactor: 1 });
+      mockTx.productUnit.findUnique.mockResolvedValue({
+        id: 1n,
+        unitId: 1,
+        conversionFactor: 1,
+      });
 
-      mockTx.purchaseReturn.update.mockResolvedValue({ ...existingReturn, deletedAt: new Date() });
+      mockTx.purchaseReturn.update.mockResolvedValue({
+        ...existingReturn,
+        deletedAt: new Date(),
+      });
       mockTx.stockBalance.findUnique.mockResolvedValue({
         id: 50n,
         productId: 10n,
@@ -249,8 +277,8 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       await service.remove(returnId);
 
       // Verify soft delete return
-      expect(mockTx.purchaseReturn.update).toHaveBeenCalledWith({
-        where: { id: returnId },
+      expect(mockTx.purchaseReturn.updateMany).toHaveBeenCalledWith({
+        where: { id: returnId, deletedAt: null },
         data: { deletedAt: expect.any(Date) },
       });
       expect(mockTx.purchaseReturnItem.updateMany).toHaveBeenCalledWith({
@@ -259,9 +287,9 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       });
 
       // Verify stock restored: 17 + 3 = 20
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 20 },
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: 3 } },
       });
 
       // Verify stock transaction recorded as PURCHASE_RETURN_CANCELLED
@@ -302,6 +330,86 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
     it("should throw NotFoundException if purchase return is not found", async () => {
       mockPrisma.purchaseReturn.findFirst.mockResolvedValue(null);
       await expect(service.remove(999n)).rejects.toThrow(NotFoundException);
+    });
+  });
+  describe("weighted average cost (audit RA-07)", () => {
+    // Original purchase line: 10 units for 1000 net -> 100 per unit
+    const purchase = {
+      id: 100n,
+      warehouseId: 1,
+      supplierId: 5,
+      grandTotal: 1000,
+      paid: 0,
+      due: 1000,
+      status: "Received",
+    };
+    const product = (averageCost: number) => ({
+      id: 10n,
+      baseUnitId: 1,
+      averageCost,
+      productUnits: [{ id: 1n, unitId: 1, conversionFactor: 1 }],
+    });
+    const lastAverage = () =>
+      mockTx.product.update.mock.calls
+        .map(([args]: any[]) => args.data.averageCost)
+        .filter((v: any) => v !== undefined)
+        .pop();
+
+    beforeEach(() => {
+      mockTx.purchase.findUnique.mockResolvedValue(purchase);
+      mockTx.purchaseReturn.findMany.mockResolvedValue([]);
+      mockTx.supplier.findUnique.mockResolvedValue({
+        id: 5,
+        purchases: [],
+        payments: [],
+      });
+    });
+
+    it("return takes the purchase cost out of the average", async () => {
+      mockPrisma.purchase.findFirst.mockResolvedValue(purchase);
+      mockTx.product.findUnique.mockResolvedValue(product(110));
+      mockTx.stockBalance.findMany.mockResolvedValue([{ quantity: 20 }]);
+      mockTx.purchaseReturn.create.mockResolvedValue({ id: 601n });
+
+      await service.create({
+        purchaseId: "100",
+        returnDate: new Date().toISOString(),
+        totalAmount: 300,
+        items: [{ productId: "10", quantity: 3, unitPrice: 100, total: 300 }],
+      } as any);
+
+      // (20 * 110 - 3 * 100) / 17
+      expect(lastAverage()).toBeCloseTo(111.7647, 4);
+    });
+
+    it("deleting the return puts the same cost back", async () => {
+      mockPrisma.purchaseReturn.findFirst.mockResolvedValue({
+        id: 601n,
+        purchaseId: 100n,
+        totalAmount: 300,
+        purchase,
+        items: [
+          {
+            id: 12n,
+            productId: 10n,
+            productUnitId: 1n,
+            quantity: 3,
+            baseQuantity: 3,
+            product: { baseUnitId: 1 },
+          },
+        ],
+      });
+      mockTx.product.findUnique.mockResolvedValue(product(111.7647));
+      mockTx.stockBalance.findMany.mockResolvedValue([{ quantity: 17 }]);
+
+      await service.remove(601n);
+
+      // (17 * 111.7647 + 3 * 100) / 20 -> back to 110
+      expect(lastAverage()).toBeCloseTo(110, 3);
+      expect(mockTx.purchaseItem.findMany).toHaveBeenCalledWith({
+        where: { purchaseId: 100n, deletedAt: null },
+        include: { productUnit: true },
+      });
     });
   });
 });

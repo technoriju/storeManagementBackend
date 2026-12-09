@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException, BadRequestException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+} from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import {
   GenerateBarcodePayloadDto,
@@ -17,17 +21,18 @@ export class BarcodeService {
     return [
       {
         id: "thermal_50x25",
-        name: "Thermal 50mm × 25mm (2\" × 1\")",
+        name: 'Thermal 50mm × 25mm (2" × 1")',
         type: "thermal",
         widthMm: 50,
         heightMm: 25,
         columns: 1,
         gapMm: 2,
-        description: "Standard single-roll retail barcode printer size (Zebra, TSC, TVS)",
+        description:
+          "Standard single-roll retail barcode printer size (Zebra, TSC, TVS)",
       },
       {
         id: "thermal_38x25",
-        name: "Thermal 38mm × 25mm (1.5\" × 1\")",
+        name: 'Thermal 38mm × 25mm (1.5" × 1")',
         type: "thermal",
         widthMm: 38,
         heightMm: 25,
@@ -54,7 +59,8 @@ export class BarcodeService {
         columns: 3,
         rows: 8,
         gapMm: 0,
-        description: "Standard laser/inkjet sticker sheets (Avery 7160 compatible)",
+        description:
+          "Standard laser/inkjet sticker sheets (Avery 7160 compatible)",
       },
       {
         id: "sheet_a4_30",
@@ -65,7 +71,8 @@ export class BarcodeService {
         columns: 3,
         rows: 10,
         gapMm: 0,
-        description: "Standard laser/inkjet sticker sheets (Avery 7159 compatible)",
+        description:
+          "Standard laser/inkjet sticker sheets (Avery 7159 compatible)",
       },
       {
         id: "sheet_a4_40",
@@ -120,7 +127,10 @@ export class BarcodeService {
       take: ids.length > 0 ? ids.length : 100,
     });
 
-    const overrideMap = new Map<number, { quantity?: number; barcode?: string }>();
+    const overrideMap = new Map<
+      number,
+      { quantity?: number; barcode?: string }
+    >();
     if (dto.items) {
       dto.items.forEach((it) => overrideMap.set(Number(it.productId), it));
     }
@@ -130,7 +140,10 @@ export class BarcodeService {
       const override = overrideMap.get(pid);
 
       const stockQuantity =
-        prod.stockBalances?.reduce((sum, b) => sum + Number(b.quantity || 0), 0) ?? 0;
+        prod.stockBalances?.reduce(
+          (sum, b) => sum + Number(b.quantity || 0),
+          0,
+        ) ?? 0;
 
       const barcodeValue =
         override?.barcode ||
@@ -149,7 +162,10 @@ export class BarcodeService {
         brandName: prod.brand?.name || null,
         unitName: prod.baseUnit?.name || null,
         stockQuantity,
-        quantity: override?.quantity !== undefined && override?.quantity !== null ? override.quantity : 1,
+        quantity:
+          override?.quantity !== undefined && override?.quantity !== null
+            ? override.quantity
+            : 1,
       };
     });
 
@@ -194,7 +210,10 @@ export class BarcodeService {
         generatedBarcode = first12 + this.calculateEan13CheckDigit(first12);
       } else {
         const prefix = dto.prefix ? `${dto.prefix}-` : "SKU-";
-        const randomHex = Math.random().toString(36).substring(2, 8).toUpperCase();
+        const randomHex = Math.random()
+          .toString(36)
+          .substring(2, 8)
+          .toUpperCase();
         const timestamp = Date.now().toString().slice(-4);
         generatedBarcode = `${prefix}${randomHex}${timestamp}`;
       }
@@ -211,7 +230,9 @@ export class BarcodeService {
       }
     }
 
-    throw new BadRequestException("Could not generate a unique barcode. Please retry.");
+    throw new BadRequestException(
+      "Could not generate a unique barcode. Please retry.",
+    );
   }
 
   /**

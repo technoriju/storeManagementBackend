@@ -5,6 +5,7 @@ import { ValidationPipe, VersioningType } from "@nestjs/common";
 import helmet from "helmet";
 import { AllExceptionsFilter } from "./common/filters/all-exceptions.filter";
 import { TransformInterceptor } from "./common/interceptors/transform.interceptor";
+import { RequestContextInterceptor } from "./common/request-context";
 import { ConfigService } from "@nestjs/config";
 
 process.on("uncaughtException", (err) => {
@@ -52,10 +53,28 @@ async function bootstrap() {
   app.useGlobalFilters(new AllExceptionsFilter());
 
   // Global transform interceptor
-  app.useGlobalInterceptors(new TransformInterceptor());
+  app.useGlobalInterceptors(
+    new RequestContextInterceptor(),
+    new TransformInterceptor(),
+  );
 
-  // CORS
-  app.enableCors();
+  // CORS (audit SEC-05): CORS_ORIGINS = comma-separated list of allowed web origins.
+  // Native mobile apps send no Origin header and are not affected.
+  const corsOrigins = String(process.env.CORS_ORIGINS ?? "")
+    .split(",")
+    .map((o) => o.trim())
+    .filter(Boolean);
+  if (corsOrigins.length > 0) {
+    app.enableCors({ origin: corsOrigins, credentials: true });
+  } else if (process.env.NODE_ENV === "production") {
+    // No browser origin is allowed until CORS_ORIGINS is configured
+    app.enableCors({ origin: false });
+    console.warn(
+      "CORS_ORIGINS is not set: browser requests from other origins are blocked",
+    );
+  } else {
+    app.enableCors();
+  }
 
   // Swagger setup
   const swaggerConfig = new DocumentBuilder()

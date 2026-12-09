@@ -1,171 +1,254 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+} from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreatePurchaseReturnDto } from "./dto/create-purchase-return.dto";
 import { recalculateSupplierBalance } from "../suppliers/suppliers.service";
+import {
+  applyStockDelta,
+  attachProductUnits,
+  isCancelledStatus,
+  isStockedStatus,
+  lineBaseQuantity,
+  resolveWarehouseId,
+  reverseAverageCost,
+  round4,
+  strictStockEnabled,
+  updateAverageCost,
+} from "../inventory/stock-ledger.helper";
+import {
+  generateReturnNumber,
+  resolveReturnLines,
+} from "../inventory/returns.helper";
+import { derivePaymentState } from "../../common/money/document-totals";
+import { normalizePaymentMethod } from "../payments/payment-types";
+
+/**
+ * Net cost per stock unit of each product on the original purchase:
+ * sum(total - tax) / sum(base qty). The same value receiveLine added to the
+ * weighted average, so a return takes out exactly what the purchase put in (audit RA-07).
+ */
+function purchaseCostPerBase(lines: any[]): Map<string, number> {
+  const qty = new Map<string, number>();
+  const cost = new Map<string, number>();
+  for (const l of lines || []) {
+    const k = l.productId.toString();
+    qty.set(k, (qty.get(k) || 0) + lineBaseQuantity(l));
+    cost.set(
+      k,
+      (cost.get(k) || 0) +
+        Math.max(0, Number(l.total || 0) - Number(l.taxAmount || 0)),
+    );
+  }
+  const out = new Map<string, number>();
+  for (const [k, q] of qty) if (q > 0) out.set(k, (cost.get(k) || 0) / q);
+  return out;
+}
 
 @Injectable()
 export class PurchaseReturnsService {
   constructor(private prisma: PrismaService) {}
 
+  private async refreshPurchaseDue(tx: any, purchaseId: bigint) {
+    const purchase = await tx.purchase.findUnique({
+      where: { id: purchaseId },
+    });
+    if (!purchase) return;
+    const allReturns = await tx.purchaseReturn.findMany({
+      where: { purchaseId, deletedAt: null },
+      select: { totalAmount: true },
+    });
+    const totalReturned = allReturns.reduce(
+      (sum: number, r: any) => sum + Number(r.totalAmount || 0),
+      0,
+    );
+    const state = derivePaymentState(
+      Number(purchase.grandTotal || 0),
+      Number(purchase.paid || 0),
+      totalReturned,
+    );
+    await tx.purchase.update({ where: { id: purchaseId }, data: state });
+  }
+
   async create(createDto: CreatePurchaseReturnDto) {
-    const { items, purchaseId, ...returnData } = createDto;
+    const {
+      items,
+      purchaseId,
+      clientRequestId,
+      refundAmount,
+      refundMethod,
+      ...returnData
+    } = createDto as any;
     const purchaseIdBigInt = BigInt(purchaseId);
 
-    const purchase = await this.prisma.purchase.findUnique({
-      where: { id: purchaseIdBigInt },
+    if (clientRequestId) {
+      const already = await this.prisma.purchaseReturn.findFirst({
+        where: { clientRequestId, deletedAt: null },
+      });
+      if (already) return this.findOne(already.id);
+    }
+
+    const purchase = await this.prisma.purchase.findFirst({
+      where: { id: purchaseIdBigInt, deletedAt: null },
     });
     if (!purchase) {
       throw new NotFoundException(`Purchase with id ${purchaseId} not found`);
     }
+    if (isCancelledStatus(purchase.status)) {
+      throw new BadRequestException(
+        "Cannot create a return for a cancelled purchase",
+      );
+    }
+    // Goods that were never received cannot be sent back (audit RET-02)
+    if (!isStockedStatus(purchase.status)) {
+      throw new BadRequestException(
+        `Cannot return goods from a purchase in status '${purchase.status}'`,
+      );
+    }
+    if (!items || items.length === 0) {
+      throw new BadRequestException("A return must contain at least one item");
+    }
+    const totalAmount = Number(returnData.totalAmount || 0);
+    const refund =
+      refundAmount !== undefined && refundAmount !== null
+        ? Number(refundAmount)
+        : 0;
+    if (refund < 0 || refund > totalAmount + 0.005) {
+      throw new BadRequestException(
+        "refundAmount must be between 0 and the return total",
+      );
+    }
 
-    const returnNumber = returnData.returnNumber || `PRT-${Date.now().toString().slice(-6)}`;
+    const returnNumber = returnData.returnNumber || generateReturnNumber("PRT");
 
-    return this.prisma.$transaction(async (tx) => {
-      // 1. Resolve product units and quantities
-      const resolvedItems: any[] = [];
-      for (const item of items) {
-        const prodId = BigInt(item.productId);
-        const product = await tx.product.findUnique({
-          where: { id: prodId },
-          include: { productUnits: true },
-        });
-        if (!product) throw new NotFoundException(`Product ${item.productId} not found`);
-
-        let puId = item.productUnitId ? BigInt(item.productUnitId) : null;
-        let pu = puId ? await tx.productUnit.findUnique({ where: { id: puId } }) : null;
-
-        if (!pu) {
-          if (product.defaultPurchaseUnitId) {
-            pu = await tx.productUnit.findUnique({ where: { id: product.defaultPurchaseUnitId } });
-          } else if (product.productUnits && product.productUnits.length > 0) {
-            pu = product.productUnits[0];
-          }
-        }
-
-        const conversionFactor = pu ? Number(pu.conversionFactor || 1) : 1;
-        const baseQuantity = Number(item.quantity) * conversionFactor;
-
-        resolvedItems.push({
-          ...item,
-          productId: prodId,
-          productUnitId: pu ? pu.id : null,
-          unitId: pu?.unitId ?? (product.baseUnitId || 1),
-          baseQuantity,
-        });
-      }
-
-      // 2. Create PurchaseReturn
-      const purchaseReturn = await tx.purchaseReturn.create({
-        data: {
-          ...returnData,
-          purchaseId: purchaseIdBigInt,
-          returnNumber,
-          returnDate: new Date(returnData.returnDate),
-          status: returnData.status || "Received",
-          items: {
-            create: resolvedItems.map((item) => ({
-              productId: item.productId,
-              productUnitId: item.productUnitId,
-              quantity: Number(item.quantity),
-              unitPrice: Number(item.unitPrice),
-              taxAmount: Number(item.taxAmount || 0),
-              discount: Number(item.discount || 0),
-              total: Number(item.total),
-            })),
-          },
-        },
-        include: { items: { include: { product: true } }, purchase: true },
-      });
-
-      // 3. Deduct stock from warehouse inventory (returned back to supplier)
-      let resolvedWarehouseId = purchase.warehouseId;
-      if (!resolvedWarehouseId) {
-        const defaultWh = await tx.warehouse.findFirst({ where: { deletedAt: null } }) || (await tx.warehouse.findFirst());
-        resolvedWarehouseId = defaultWh ? defaultWh.id : null;
-      }
-
-      if (resolvedWarehouseId) {
-        for (const item of resolvedItems) {
-          const existingStock = await tx.stockBalance.findUnique({
-            where: {
-              productId_warehouseId: {
-                productId: item.productId,
-                warehouseId: resolvedWarehouseId,
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const originalItems = await tx.purchaseItem.findMany({
+            where: { purchaseId: purchaseIdBigInt, deletedAt: null },
+            include: { productUnit: true },
+          });
+          const previousReturnItems = await attachProductUnits(
+            tx,
+            await tx.purchaseReturnItem.findMany({
+              where: {
+                purchaseReturn: {
+                  purchaseId: purchaseIdBigInt,
+                  deletedAt: null,
+                },
+                deletedAt: null,
               },
-            },
+            }),
+          );
+
+          const resolvedItems = await resolveReturnLines(tx, {
+            label: "purchase",
+            originalLines: originalItems,
+            previousReturnLines: previousReturnItems,
+            items,
+            totalAmount,
           });
 
-          if (existingStock) {
-            await tx.stockBalance.update({
-              where: { id: existingStock.id },
-              data: { quantity: Number(existingStock.quantity) - item.baseQuantity },
-            });
-          } else {
-            await tx.stockBalance.create({
-              data: {
-                productId: item.productId,
-                warehouseId: resolvedWarehouseId,
-                quantity: -item.baseQuantity,
-              },
-            });
-          }
-
-          await tx.stockTransaction.create({
+          const purchaseReturn = await tx.purchaseReturn.create({
             data: {
-              productId: item.productId,
-              warehouseId: resolvedWarehouseId,
-              transactionType: "PURCHASE_RETURN",
-              referenceId: `PURCHASE-RETURN-${purchaseReturn.id}`,
-              unitId: item.unitId,
-              unitQuantity: -Number(item.quantity),
-              baseQuantity: -item.baseQuantity,
+              ...returnData,
+              clientRequestId: clientRequestId || null,
+              purchaseId: purchaseIdBigInt,
+              returnNumber,
+              returnDate: new Date(returnData.returnDate),
+              status: returnData.status || "Returned",
+              items: {
+                create: resolvedItems.map((item) => ({
+                  productId: item.productId,
+                  productUnitId: item.productUnitId,
+                  quantity: Number(item.quantity),
+                  unitPrice: Number(item.unitPrice),
+                  taxAmount: Number(item.taxAmount || 0),
+                  discount: Number(item.discount || 0),
+                  total: Number(item.total),
+                  baseQuantity: item.baseQuantity,
+                })),
+              },
             },
+            include: { items: { include: { product: true } }, purchase: true },
           });
-        }
 
-        for (const item of resolvedItems) {
-          try {
-            await tx.product.update({
-              where: { id: item.productId },
-              data: { version: { increment: 1 }, updatedAt: new Date() },
+          const resolvedWarehouseId = await resolveWarehouseId(
+            tx,
+            purchase.warehouseId,
+          );
+          if (resolvedWarehouseId) {
+            const costPerBase = purchaseCostPerBase(originalItems);
+            for (const item of resolvedItems) {
+              const unitCost = costPerBase.get(item.productId.toString());
+              if (unitCost !== undefined) {
+                await reverseAverageCost(
+                  tx,
+                  item.productId,
+                  item.baseQuantity,
+                  unitCost,
+                );
+              }
+              await applyStockDelta(tx, {
+                productId: item.productId,
+                warehouseId: resolvedWarehouseId,
+                delta: -item.baseQuantity,
+                strict: strictStockEnabled(),
+              });
+              await tx.stockTransaction.create({
+                data: {
+                  productId: item.productId,
+                  warehouseId: resolvedWarehouseId,
+                  transactionType: "PURCHASE_RETURN",
+                  referenceId: `PURCHASE-RETURN-${purchaseReturn.id}`,
+                  unitId: item.unitId,
+                  unitQuantity: -Number(item.quantity),
+                  baseQuantity: -item.baseQuantity,
+                },
+              });
+              await tx.product.update({
+                where: { id: item.productId },
+                data: { version: { increment: 1 }, updatedAt: new Date() },
+              });
+            }
+          }
+
+          // Cash received back from the supplier (audit RET-04)
+          if (refund > 0) {
+            await tx.payment.create({
+              data: {
+                paymentDate: new Date(),
+                amount: refund,
+                paymentMethod: normalizePaymentMethod(refundMethod),
+                referenceNumber: returnNumber,
+                type: "receive",
+                notes: `Refund for purchase return ${returnNumber}`,
+                supplierId: purchase.supplierId,
+              },
             });
-          } catch (_) {}
-        }
-      }
+          }
 
-      // 4. Update parent purchase due and payment status
-      const allReturns = await tx.purchaseReturn.findMany({
-        where: { purchaseId: purchaseIdBigInt, deletedAt: null },
-        select: { totalAmount: true },
-      });
-      const totalReturned = allReturns.reduce((sum, r) => sum + Number(r.totalAmount || 0), 0);
-      const originalGrandTotal = Number(purchase.grandTotal || 0);
-      const paidAmt = Number(purchase.paid || 0);
-      const effectiveTotal = Math.max(0, originalGrandTotal - totalReturned);
-      const newDue = Math.max(0, Number((effectiveTotal - paidAmt).toFixed(2)));
-      let newPayStatus = purchase.paymentStatus;
-      if (newDue === 0 && (paidAmt > 0 || effectiveTotal === 0)) {
-        newPayStatus = "Paid";
-      } else if (paidAmt > 0) {
-        newPayStatus = "Partial";
-      } else {
-        newPayStatus = "Unpaid";
-      }
+          await this.refreshPurchaseDue(tx, purchaseIdBigInt);
 
-      await tx.purchase.update({
-        where: { id: purchaseIdBigInt },
-        data: {
-          due: newDue,
-          paymentStatus: newPayStatus,
+          if (purchase.supplierId) {
+            await recalculateSupplierBalance(tx, purchase.supplierId);
+          }
+
+          return purchaseReturn;
         },
-      });
-
-      if (purchase.supplierId) {
-        await recalculateSupplierBalance(tx, purchase.supplierId);
+        { maxWait: 10000, timeout: 30000 },
+      );
+    } catch (err: any) {
+      if (clientRequestId && err?.code === "P2002") {
+        const winner = await this.prisma.purchaseReturn.findFirst({
+          where: { clientRequestId, deletedAt: null },
+        });
+        if (winner) return this.findOne(winner.id);
       }
-
-      return purchaseReturn;
-    }, { maxWait: 10000, timeout: 30000 });
+      throw err;
+    }
   }
 
   async findAll() {
@@ -194,25 +277,16 @@ export class PurchaseReturnsService {
   }
 
   async remove(id: bigint) {
-    const item = await this.prisma.purchaseReturn.findFirst({
-      where: { id, deletedAt: null },
-      include: {
-        purchase: { include: { supplier: true } },
-        items: { include: { product: true } },
-      },
-    });
-    if (!item) {
-      throw new NotFoundException("Purchase return not found");
-    }
+    const item = await this.findOne(id);
 
     return this.prisma.$transaction(async (tx) => {
-      // 1. Soft-delete the return
-      const result = await tx.purchaseReturn.update({
-        where: { id },
+      // Claim the row first so two concurrent deletes cannot both reverse stock (audit RET-05)
+      const claimed = await tx.purchaseReturn.updateMany({
+        where: { id, deletedAt: null },
         data: { deletedAt: new Date() },
       });
-
-      // 2. Soft-delete the return items
+      if (!claimed || claimed.count !== 1)
+        throw new NotFoundException("Purchase return not found");
       if (tx.purchaseReturnItem?.updateMany) {
         await tx.purchaseReturnItem.updateMany({
           where: { purchaseReturnId: id },
@@ -220,105 +294,77 @@ export class PurchaseReturnsService {
         });
       }
 
-      // 3. Restore warehouse stock
-      let targetWarehouseId = item.purchase?.warehouseId;
-      if (!targetWarehouseId) {
-        const defaultWh = await tx.warehouse.findFirst({ where: { deletedAt: null } }) || (await tx.warehouse.findFirst());
-        targetWarehouseId = defaultWh ? defaultWh.id : null;
-      }
-
+      // Put the returned goods back in stock
+      const targetWarehouseId = await resolveWarehouseId(
+        tx,
+        item.purchase?.warehouseId,
+      );
       if (targetWarehouseId && item.items && item.items.length > 0) {
-        for (const retItem of item.items) {
-          let convFactor = 1;
-          let targetUnitId = retItem.product?.baseUnitId ?? null;
-          if (retItem.productUnitId) {
-            const pu = await tx.productUnit.findUnique({ where: { id: retItem.productUnitId } });
-            if (pu?.conversionFactor) convFactor = Number(pu.conversionFactor);
-            if (pu?.unitId) targetUnitId = pu.unitId;
+        const retItems = await attachProductUnits(tx, item.items as any[]);
+        const purchaseLines =
+          item.purchaseId && tx.purchaseItem?.findMany
+            ? await tx.purchaseItem.findMany({
+                where: { purchaseId: item.purchaseId, deletedAt: null },
+                include: { productUnit: true },
+              })
+            : [];
+        const costPerBase = purchaseCostPerBase(purchaseLines);
+        for (const retItem of retItems as any[]) {
+          const baseQty = round4(lineBaseQuantity(retItem));
+          const unitCost = costPerBase.get(retItem.productId.toString());
+          if (unitCost !== undefined) {
+            await updateAverageCost(
+              tx,
+              retItem.productId,
+              baseQty,
+              baseQty * unitCost,
+            );
           }
-          const baseQty = Number(retItem.quantity) * convFactor;
-
-          const existingStock = await tx.stockBalance.findUnique({
-            where: {
-              productId_warehouseId: {
-                productId: retItem.productId,
-                warehouseId: targetWarehouseId,
-              },
-            },
+          await applyStockDelta(tx, {
+            productId: retItem.productId,
+            warehouseId: targetWarehouseId,
+            delta: baseQty,
           });
-
-          if (existingStock) {
-            await tx.stockBalance.update({
-              where: { id: existingStock.id },
-              data: { quantity: Number(existingStock.quantity) + baseQty },
-            });
-          } else {
-            await tx.stockBalance.create({
-              data: {
-                productId: retItem.productId,
-                warehouseId: targetWarehouseId,
-                quantity: baseQty,
-              },
-            });
-          }
-
           await tx.stockTransaction.create({
             data: {
               productId: retItem.productId,
               warehouseId: targetWarehouseId,
               transactionType: "PURCHASE_RETURN_CANCELLED",
               referenceId: `PURCHASE-RETURN-${item.id}`,
-              unitId: targetUnitId,
+              unitId:
+                retItem.productUnit?.unitId ??
+                retItem.product?.baseUnitId ??
+                null,
               unitQuantity: Number(retItem.quantity),
               baseQuantity: baseQty,
             },
           });
-
-          try {
-            await tx.product.update({
-              where: { id: retItem.productId },
-              data: { version: { increment: 1 }, updatedAt: new Date() },
-            });
-          } catch (_) {}
+          await tx.product.update({
+            where: { id: retItem.productId },
+            data: { version: { increment: 1 }, updatedAt: new Date() },
+          });
         }
       }
 
-      // 4. Recalculate parent purchase due and payment status after return removal
-      const allReturns = await tx.purchaseReturn.findMany({
-        where: { purchaseId: item.purchaseId, deletedAt: null },
-        select: { totalAmount: true },
-      });
-      const totalReturned = allReturns.reduce((sum, r) => sum + Number(r.totalAmount || 0), 0);
-      const currentPurchase = await tx.purchase.findUnique({ where: { id: item.purchaseId } });
-      if (currentPurchase) {
-        const originalGrandTotal = Number(currentPurchase.grandTotal || 0);
-        const paidAmt = Number(currentPurchase.paid || 0);
-        const effectiveTotal = Math.max(0, originalGrandTotal - totalReturned);
-        const newDue = Math.max(0, Number((effectiveTotal - paidAmt).toFixed(2)));
-        let newPayStatus = currentPurchase.paymentStatus;
-        if (newDue === 0 && (paidAmt > 0 || effectiveTotal === 0)) {
-          newPayStatus = "Paid";
-        } else if (paidAmt > 0) {
-          newPayStatus = "Partial";
-        } else {
-          newPayStatus = "Unpaid";
-        }
-
-        await tx.purchase.update({
-          where: { id: item.purchaseId },
-          data: {
-            due: newDue,
-            paymentStatus: newPayStatus,
+      if (item.returnNumber && tx.payment?.updateMany) {
+        await tx.payment.updateMany({
+          where: {
+            referenceNumber: item.returnNumber,
+            supplierId: item.purchase?.supplierId ?? null,
+            type: "receive",
+            deletedAt: null,
           },
+          data: { deletedAt: new Date() },
         });
       }
 
-      // 5. Recalculate supplier balance
+      await this.refreshPurchaseDue(tx, item.purchaseId);
+
       if (item.purchase?.supplierId) {
         await recalculateSupplierBalance(tx, item.purchase.supplierId);
       }
 
-      return result;
+      return { ...item, deletedAt: new Date() };
     });
   }
 }

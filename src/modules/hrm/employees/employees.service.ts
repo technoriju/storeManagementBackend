@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException, ConflictException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+} from "@nestjs/common";
 import { PrismaService } from "../../../infrastructure/data-access/prisma/prisma.service";
 import { CreateEmployeeDto } from "./dto/create-employee.dto";
 import { UpdateEmployeeDto } from "./dto/update-employee.dto";
@@ -22,14 +26,18 @@ export class EmployeesService {
       where: { employeeCode, deletedAt: null },
     });
     if (codeExists) {
-      throw new ConflictException(`Employee code "${employeeCode}" already exists`);
+      throw new ConflictException(
+        `Employee code "${employeeCode}" already exists`,
+      );
     }
 
     // Validate foreign keys safely to avoid Prisma P2003 foreign key constraint errors
     let departmentId: number | null = null;
     let departmentName = dto.departmentName || null;
     if (dto.departmentId && dto.departmentId > 0) {
-      const dept = await this.prisma.department.findUnique({ where: { id: dto.departmentId } });
+      const dept = await this.prisma.department.findUnique({
+        where: { id: dto.departmentId },
+      });
       if (dept) {
         departmentId = dept.id;
         departmentName = dept.name;
@@ -39,7 +47,9 @@ export class EmployeesService {
     let designationId: number | null = null;
     let designationName = dto.designationName || null;
     if (dto.designationId && dto.designationId > 0) {
-      const desig = await this.prisma.designation.findUnique({ where: { id: dto.designationId } });
+      const desig = await this.prisma.designation.findUnique({
+        where: { id: dto.designationId },
+      });
       if (desig) {
         designationId = desig.id;
         designationName = desig.name;
@@ -49,7 +59,9 @@ export class EmployeesService {
     let shiftId: number | null = null;
     let shiftName = dto.shiftName || null;
     if (dto.shiftId && dto.shiftId > 0) {
-      const shift = await this.prisma.shift.findUnique({ where: { id: dto.shiftId } });
+      const shift = await this.prisma.shift.findUnique({
+        where: { id: dto.shiftId },
+      });
       if (shift) {
         shiftId = shift.id;
         shiftName = shift.name;
@@ -85,7 +97,11 @@ export class EmployeesService {
     });
   }
 
-  async findAll(params?: { departmentId?: number; status?: string; search?: string }) {
+  async findAll(params?: {
+    departmentId?: number;
+    status?: string;
+    search?: string;
+  }) {
     const where: any = { deletedAt: null };
 
     if (params?.departmentId) {
@@ -112,7 +128,9 @@ export class EmployeesService {
       include: {
         department: { select: { id: true, name: true, code: true } },
         designation: { select: { id: true, name: true, code: true } },
-        shift: { select: { id: true, name: true, startTime: true, endTime: true } },
+        shift: {
+          select: { id: true, name: true, startTime: true, endTime: true },
+        },
       },
       orderBy: { id: "desc" },
     });
@@ -160,10 +178,16 @@ export class EmployeesService {
 
     if (dto.employeeCode && dto.employeeCode !== emp.employeeCode) {
       const exists = await this.prisma.employee.findFirst({
-        where: { employeeCode: dto.employeeCode, id: { not: realId }, deletedAt: null },
+        where: {
+          employeeCode: dto.employeeCode,
+          id: { not: realId },
+          deletedAt: null,
+        },
       });
       if (exists) {
-        throw new ConflictException(`Employee code "${dto.employeeCode}" already exists`);
+        throw new ConflictException(
+          `Employee code "${dto.employeeCode}" already exists`,
+        );
       }
     }
 
@@ -172,7 +196,9 @@ export class EmployeesService {
     let departmentName = dto.departmentName || emp.departmentName;
     if (dto.departmentId !== undefined) {
       if (dto.departmentId && dto.departmentId > 0) {
-        const dept = await this.prisma.department.findUnique({ where: { id: dto.departmentId } });
+        const dept = await this.prisma.department.findUnique({
+          where: { id: dto.departmentId },
+        });
         if (dept) {
           departmentId = dept.id;
           departmentName = dept.name;
@@ -188,7 +214,9 @@ export class EmployeesService {
     let designationName = dto.designationName || emp.designationName;
     if (dto.designationId !== undefined) {
       if (dto.designationId && dto.designationId > 0) {
-        const desig = await this.prisma.designation.findUnique({ where: { id: dto.designationId } });
+        const desig = await this.prisma.designation.findUnique({
+          where: { id: dto.designationId },
+        });
         if (desig) {
           designationId = desig.id;
           designationName = desig.name;
@@ -204,7 +232,9 @@ export class EmployeesService {
     let shiftName = dto.shiftName || emp.shiftName;
     if (dto.shiftId !== undefined) {
       if (dto.shiftId && dto.shiftId > 0) {
-        const shift = await this.prisma.shift.findUnique({ where: { id: dto.shiftId } });
+        const shift = await this.prisma.shift.findUnique({
+          where: { id: dto.shiftId },
+        });
         if (shift) {
           shiftId = shift.id;
           shiftName = shift.name;
@@ -230,12 +260,17 @@ export class EmployeesService {
         designationName,
         shiftId,
         shiftName,
-        joiningDate: dto.joiningDate ? new Date(dto.joiningDate) : emp.joiningDate,
+        joiningDate: dto.joiningDate
+          ? new Date(dto.joiningDate)
+          : emp.joiningDate,
         salary: dto.salary !== undefined ? Number(dto.salary) : emp.salary,
         employmentType: dto.employmentType || emp.employmentType,
         status: dto.status || emp.status,
         address: dto.address !== undefined ? dto.address : emp.address,
-        emergencyContact: dto.emergencyContact !== undefined ? dto.emergencyContact : emp.emergencyContact,
+        emergencyContact:
+          dto.emergencyContact !== undefined
+            ? dto.emergencyContact
+            : emp.emergencyContact,
         version: { increment: 1 },
       },
       include: {
@@ -247,7 +282,7 @@ export class EmployeesService {
   }
 
   async remove(id: number) {
-    let emp = await this.prisma.employee.findFirst({
+    const emp = await this.prisma.employee.findFirst({
       where: { id, deletedAt: null },
     });
 

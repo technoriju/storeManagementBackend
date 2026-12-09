@@ -43,11 +43,13 @@ describe("ReportsService", () => {
           ],
           items: [
             {
+              productId: "prod-1",
               quantity: 2,
               unitPrice: 500,
               product: { prices: [{ priceType: "PURCHASE", price: 300 }] },
             },
           ],
+          returns: [],
           _count: { items: 1 },
           subTotal: 1000,
           taxTotal: 180,
@@ -235,6 +237,13 @@ describe("ReportsService", () => {
       ]),
     },
     saleItem: {
+      findMany: jest.fn().mockResolvedValue([
+        {
+          quantity: 2,
+          unitPrice: 500,
+          product: { prices: [{ priceType: "PURCHASE", price: 300 }] },
+        },
+      ]),
       groupBy: jest.fn().mockResolvedValue([
         {
           productId: "prod-1",
@@ -297,7 +306,10 @@ describe("ReportsService", () => {
 
   it("3. should return profit report", async () => {
     const res = await service.getProfitReport({});
-    expect(res.summary.totalRevenue).toBe(1130);
+    // revenue excludes the 180 of tax collected (audit RPT-01)
+    expect(res.summary.totalRevenue).toBe(950);
+    expect(res.summary.taxCollected).toBe(180);
+    expect(res.summary.costOfGoodsSold).toBe(600);
     expect(res.summary.grossProfit).toBeDefined();
     expect(res.summary.netProfit).toBeDefined();
   });

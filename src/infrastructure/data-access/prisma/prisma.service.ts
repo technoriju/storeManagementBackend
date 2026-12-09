@@ -1,5 +1,6 @@
 import { Injectable, OnModuleInit, OnModuleDestroy } from "@nestjs/common";
 import { PrismaClient } from "@prisma/client";
+import { auditTxBuffer, requestContext } from "../../../common/request-context";
 
 @Injectable()
 export class PrismaService
@@ -14,6 +15,7 @@ export class PrismaService
 
   async onModuleInit() {
     await this.$connect();
+    this.wrapTransactions();
 
     // Audit Middleware
     this.$use(async (params, next) => {
@@ -23,8 +25,23 @@ export class PrismaService
         "ProductPrice",
         "StockTransaction",
         "Sale",
+        "SaleItem",
         "Purchase",
+        "PurchaseItem",
         "Payment",
+        "SalePayment",
+        "PurchasePayment",
+        "SaleReturn",
+        "PurchaseReturn",
+        "Customer",
+        "Supplier",
+        "Product",
+        "BankAccount",
+        "MoneyTransfer",
+        "Expense",
+        "Income",
+        "Setting",
+        "Role",
         "RolePermission",
         "User",
       ];
@@ -52,20 +69,51 @@ export class PrismaService
             entityId = params.args.where.id;
           }
 
-          await this.auditLog.create({
-            data: {
-              action: params.action,
-              entityType: params.model,
-              entityId: String(entityId),
-              details: JSON.parse(JSON.stringify(params.args)),
-            },
-          });
+          const row = {
+            userId: requestContext.getStore()?.userId ?? null,
+            action: params.action,
+            entityType: params.model,
+            entityId: String(entityId),
+            details: JSON.parse(
+              JSON.stringify(params.args, (_k, v) =>
+                typeof v === "bigint" ? v.toString() : v,
+              ),
+            ),
+          };
+          // Inside an interactive transaction: keep the row until the transaction commits, so a
+          // rolled-back write is never logged as if it happened (audit AUD-01)
+          const txBuffer = auditTxBuffer.getStore();
+          if (txBuffer) txBuffer.rows.push(row);
+          else await this.auditLog.create({ data: row });
         } catch (error) {
           console.error("Audit log failed:", error);
         }
       }
       return result;
     });
+  }
+
+  /**
+   * Interactive transactions collect their audit rows and write them only after commit.
+   * Array-form transactions are passed through unchanged.
+   */
+  private wrapTransactions() {
+    const original = (this.$transaction as any).bind(this);
+    (this as any).$transaction = async (arg: any, options?: any) => {
+      if (typeof arg !== "function") return original(arg, options);
+      const buffer = { rows: [] as any[] };
+      const result = await auditTxBuffer.run(buffer, () =>
+        original(arg, options),
+      );
+      if (buffer.rows.length > 0) {
+        try {
+          await this.auditLog.createMany({ data: buffer.rows });
+        } catch (error) {
+          console.error("Audit log failed:", error);
+        }
+      }
+      return result;
+    };
   }
 
   async onModuleDestroy() {

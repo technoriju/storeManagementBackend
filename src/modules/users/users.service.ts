@@ -5,7 +5,11 @@ import {
   BadRequestException,
 } from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
-import { CreateUserDto, UpdateUserDto, ChangePasswordDto } from "./dto/users.dto";
+import {
+  CreateUserDto,
+  UpdateUserDto,
+  ChangePasswordDto,
+} from "./dto/users.dto";
 import * as bcrypt from "bcryptjs";
 
 @Injectable()
@@ -142,7 +146,9 @@ export class UsersService {
     });
 
     if (existing) {
-      throw new ConflictException(`Username '${dto.username}' is already in use`);
+      throw new ConflictException(
+        `Username '${dto.username}' is already in use`,
+      );
     }
 
     // Verify role exists
@@ -168,7 +174,9 @@ export class UsersService {
         where: { id: targetCompanyId },
       });
       if (!company) {
-        throw new NotFoundException(`Company with ID ${targetCompanyId} not found`);
+        throw new NotFoundException(
+          `Company with ID ${targetCompanyId} not found`,
+        );
       }
     }
 
@@ -234,7 +242,9 @@ export class UsersService {
           where: { id: dto.branchId },
         });
         if (!branch) {
-          throw new NotFoundException(`Branch with ID ${dto.branchId} not found`);
+          throw new NotFoundException(
+            `Branch with ID ${dto.branchId} not found`,
+          );
         }
       }
       updateData.branchId = dto.branchId;
@@ -245,7 +255,9 @@ export class UsersService {
         where: { id: dto.companyId },
       });
       if (!company) {
-        throw new NotFoundException(`Company with ID ${dto.companyId} not found`);
+        throw new NotFoundException(
+          `Company with ID ${dto.companyId} not found`,
+        );
       }
       updateData.companyId = dto.companyId;
     }
@@ -277,7 +289,9 @@ export class UsersService {
     }
 
     if (user.username === "admin" && !isActive) {
-      throw new BadRequestException("Primary administrator cannot be deactivated");
+      throw new BadRequestException(
+        "Primary administrator cannot be deactivated",
+      );
     }
 
     await this.prisma.user.update({
@@ -301,7 +315,9 @@ export class UsersService {
     }
 
     if (user.username === "admin") {
-      throw new BadRequestException("Primary administrator account cannot be deleted");
+      throw new BadRequestException(
+        "Primary administrator account cannot be deleted",
+      );
     }
 
     await this.prisma.user.update({
@@ -329,7 +345,10 @@ export class UsersService {
     }
 
     if (dto.currentPassword) {
-      const match = await bcrypt.compare(dto.currentPassword, user.passwordHash);
+      const match = await bcrypt.compare(
+        dto.currentPassword,
+        user.passwordHash,
+      );
       if (!match) {
         throw new BadRequestException("Current password does not match");
       }

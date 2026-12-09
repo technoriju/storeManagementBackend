@@ -13,21 +13,18 @@ import { PaymentsService } from "./payments.service";
 import { CreatePaymentDto } from "./dto/create-payment.dto";
 import { UpdatePaymentDto } from "./dto/update-payment.dto";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../auth/guards/permissions.guard";
+import { Permissions } from "../auth/decorators/permissions.decorator";
 
 @ApiTags("Payments")
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("payments")
 export class PaymentsController {
   constructor(private readonly paymentsService: PaymentsService) {}
 
-  @ApiOperation({ summary: "Sync payments (create/update)" })
-  @Post("sync")
-  sync(@Body() payloads: any[]) {
-    return this.paymentsService.sync(payloads);
-  }
-
   @ApiOperation({ summary: "Create a new payment" })
+  @Permissions("payments:manage")
   @Post()
   create(@Body() createPaymentDto: CreatePaymentDto) {
     return this.paymentsService.create(createPaymentDto);
@@ -46,12 +43,14 @@ export class PaymentsController {
   }
 
   @ApiOperation({ summary: "Update a payment by id" })
+  @Permissions("payments:manage")
   @Patch(":id")
   update(@Param("id") id: string, @Body() updatePaymentDto: UpdatePaymentDto) {
     return this.paymentsService.update(+id, updatePaymentDto);
   }
 
   @ApiOperation({ summary: "Delete a payment by id" })
+  @Permissions("payments:manage")
   @Delete(":id")
   remove(@Param("id") id: string) {
     return this.paymentsService.remove(+id);

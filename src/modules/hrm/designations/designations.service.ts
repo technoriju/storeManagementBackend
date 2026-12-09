@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException, ConflictException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+} from "@nestjs/common";
 import { PrismaService } from "../../../infrastructure/data-access/prisma/prisma.service";
 import { CreateDesignationDto } from "./dto/create-designation.dto";
 import { UpdateDesignationDto } from "./dto/update-designation.dto";
@@ -12,12 +16,16 @@ export class DesignationsService {
       where: { code: dto.code, deletedAt: null },
     });
     if (existing) {
-      throw new ConflictException(`Designation code "${dto.code}" already exists`);
+      throw new ConflictException(
+        `Designation code "${dto.code}" already exists`,
+      );
     }
 
     let departmentName = dto.departmentName;
     if (dto.departmentId && !departmentName) {
-      const dept = await this.prisma.department.findUnique({ where: { id: dto.departmentId } });
+      const dept = await this.prisma.department.findUnique({
+        where: { id: dto.departmentId },
+      });
       departmentName = dept?.name;
     }
 
@@ -80,13 +88,17 @@ export class DesignationsService {
         where: { code: dto.code, id: { not: id }, deletedAt: null },
       });
       if (exists) {
-        throw new ConflictException(`Designation code "${dto.code}" already exists`);
+        throw new ConflictException(
+          `Designation code "${dto.code}" already exists`,
+        );
       }
     }
 
     let departmentName = dto.departmentName;
     if (dto.departmentId && !departmentName) {
-      const dept = await this.prisma.department.findUnique({ where: { id: dto.departmentId } });
+      const dept = await this.prisma.department.findUnique({
+        where: { id: dto.departmentId },
+      });
       departmentName = dept?.name;
     }
 
@@ -112,7 +124,7 @@ export class DesignationsService {
 
     if (item._count.employees > 0) {
       throw new ConflictException(
-        `Cannot delete designation "${item.name}" with ${item._count.employees} assigned employees`
+        `Cannot delete designation "${item.name}" with ${item._count.employees} assigned employees`,
       );
     }
 

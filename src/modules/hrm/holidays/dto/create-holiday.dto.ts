@@ -12,7 +12,10 @@ export class CreateHolidayDto {
   @IsNotEmpty()
   date: string;
 
-  @ApiPropertyOptional({ description: "Classification: PUBLIC | COMPANY | OPTIONAL", default: "PUBLIC" })
+  @ApiPropertyOptional({
+    description: "Classification: PUBLIC | COMPANY | OPTIONAL",
+    default: "PUBLIC",
+  })
   @IsString()
   @IsOptional()
   type?: string;

@@ -1,3 +1,4 @@
+import { resolveJwtSecret } from "./jwt-secret";
 import { Module } from "@nestjs/common";
 import { JwtModule } from "@nestjs/jwt";
 import { PassportModule } from "@nestjs/passport";
@@ -14,7 +15,7 @@ import { PrismaModule } from "../../infrastructure/data-access/prisma/prisma.mod
     JwtModule.registerAsync({
       imports: [ConfigModule],
       useFactory: async (configService: ConfigService) => ({
-        secret: configService.get<string>("JWT_SECRET", "super-secret"),
+        secret: resolveJwtSecret(configService.get<string>("JWT_SECRET")),
         signOptions: { expiresIn: "15m" }, // short-lived access token
       }),
       inject: [ConfigService],

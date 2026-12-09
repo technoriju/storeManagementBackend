@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException, ConflictException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+} from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateCategoryDto } from "./dto/create-category.dto";
 import { UpdateCategoryDto } from "./dto/update-category.dto";
@@ -23,7 +27,7 @@ export class CategoriesService {
   async findAll() {
     return this.prisma.category.findMany({
       where: { deletedAt: null },
-      orderBy: { id: 'desc' },
+      orderBy: { id: "desc" },
     });
   }
 
@@ -53,7 +57,11 @@ export class CategoriesService {
 
     if (updateCategoryDto.name && updateCategoryDto.name !== category.name) {
       const existing = await this.prisma.category.findFirst({
-        where: { name: updateCategoryDto.name, id: { not: id }, deletedAt: null },
+        where: {
+          name: updateCategoryDto.name,
+          id: { not: id },
+          deletedAt: null,
+        },
       });
       if (existing) {
         throw new ConflictException("Category name already exists");

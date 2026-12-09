@@ -9,6 +9,7 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
   const mockTx: any = {
     product: {
       findUnique: jest.fn(),
+      update: jest.fn(),
     },
     productUnit: {
       findUnique: jest.fn(),
@@ -16,6 +17,12 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
     },
     sale: {
       update: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      // re-read inside the transaction after the row lock: same stored sale
+      findFirst: (...args: any[]) => mockPrisma.sale.findFirst(...args),
+    },
+    saleReturn: {
+      findMany: jest.fn().mockResolvedValue([]),
     },
     saleItem: {
       deleteMany: jest.fn(),
@@ -37,6 +44,7 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
     stockBalance: {
       findUnique: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       create: jest.fn(),
     },
     stockTransaction: {
@@ -49,6 +57,9 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
       findFirst: jest.fn(),
       findMany: jest.fn(),
       update: jest.fn(),
+    },
+    saleReturn: {
+      count: jest.fn().mockResolvedValue(0),
     },
     $transaction: jest.fn((cb) => cb(mockTx)),
   };
@@ -90,7 +101,10 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
         warehouseId: 1,
         quantity: 15,
       });
-      mockTx.sale.update.mockResolvedValue({ ...existingSale, deletedAt: new Date() });
+      mockTx.sale.update.mockResolvedValue({
+        ...existingSale,
+        deletedAt: new Date(),
+      });
 
       const result = await service.remove(saleId);
 
@@ -98,6 +112,7 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
         where: { id: saleId, deletedAt: null },
         include: {
           items: {
+            where: { deletedAt: null },
             include: {
               productUnit: true,
             },
@@ -105,10 +120,10 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
         },
       });
 
-      // Verifies stock balance is restored: 15 + 5 = 20
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 20 },
+      // Verifies stock balance is restored atomically (+5) instead of read-modify-write
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: 5 } },
       });
 
       // Verifies stock transaction recorded
@@ -133,8 +148,9 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
         where: { saleId },
         data: { deletedAt: expect.any(Date) },
       });
-      expect(mockTx.sale.update).toHaveBeenCalledWith({
-        where: { id: saleId },
+      // the sale row is claimed (soft-deleted) atomically before stock is reversed
+      expect(mockTx.sale.updateMany).toHaveBeenCalledWith({
+        where: { id: saleId, deletedAt: null },
         data: { deletedAt: expect.any(Date) },
       });
     });
@@ -168,16 +184,33 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
         baseUnitId: 1,
         productUnits: [{ id: 2n, unitId: 1, conversionFactor: 1 }],
       });
-      mockTx.productUnit.findUnique.mockResolvedValue({ id: 2n, unitId: 1, conversionFactor: 1 });
+      mockTx.productUnit.findUnique.mockResolvedValue({
+        id: 2n,
+        unitId: 1,
+        conversionFactor: 1,
+      });
 
       // Stock balance exists: 20
       mockTx.stockBalance.findUnique
-        .mockResolvedValueOnce({ id: 50n, productId: 10n, warehouseId: 1, quantity: 20 }) // for reverse: 20 + 5 = 25
-        .mockResolvedValueOnce({ id: 50n, productId: 10n, warehouseId: 1, quantity: 25 }); // for new: 25 - 8 = 17
+        .mockResolvedValueOnce({
+          id: 50n,
+          productId: 10n,
+          warehouseId: 1,
+          quantity: 20,
+        }) // for reverse: 20 + 5 = 25
+        .mockResolvedValueOnce({
+          id: 50n,
+          productId: 10n,
+          warehouseId: 1,
+          quantity: 25,
+        }); // for new: 25 - 8 = 17
 
       mockTx.sale.update.mockResolvedValue({ id: saleId, grandTotal: 800 });
 
       const updateDto: any = {
+        subTotal: 800,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 800,
         items: [
           {
@@ -191,16 +224,16 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
 
       await service.update(saleId, updateDto);
 
-      // Verify reverse old stock: +5
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 25 },
+      // Verify reverse old stock: +5 (atomic increment)
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: 5 } },
       });
 
-      // Verify deduct new stock: 25 - 8 = 17
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 17 },
+      // Verify deduct new stock: -8 (atomic decrement)
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: -8 } },
       });
 
       // Verify stock transaction recorded
@@ -229,7 +262,9 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
       });
 
       // Verify sale items replaced
-      expect(mockTx.saleItem.deleteMany).toHaveBeenCalledWith({ where: { saleId } });
+      expect(mockTx.saleItem.deleteMany).toHaveBeenCalledWith({
+        where: { saleId },
+      });
       expect(mockTx.saleItem.createMany).toHaveBeenCalled();
     });
   });

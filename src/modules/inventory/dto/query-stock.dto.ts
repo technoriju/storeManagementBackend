@@ -3,7 +3,9 @@ import { IsOptional, IsString } from "class-validator";
 import { Type } from "class-transformer";
 
 export class QueryStockDto {
-  @ApiPropertyOptional({ description: "Search query for product name, SKU, code, or barcode" })
+  @ApiPropertyOptional({
+    description: "Search query for product name, SKU, code, or barcode",
+  })
   @IsOptional()
   @IsString()
   search?: string;
@@ -23,7 +25,9 @@ export class QueryStockDto {
   @Type(() => Number)
   warehouseId?: number;
 
-  @ApiPropertyOptional({ description: "Filter by status: IN_STOCK, LOW_STOCK, OUT_OF_STOCK" })
+  @ApiPropertyOptional({
+    description: "Filter by status: IN_STOCK, LOW_STOCK, OUT_OF_STOCK",
+  })
   @IsOptional()
   @IsString()
   status?: string;
