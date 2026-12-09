@@ -14,15 +14,18 @@ import { DepartmentsService } from "./departments.service";
 import { CreateDepartmentDto } from "./dto/create-department.dto";
 import { UpdateDepartmentDto } from "./dto/update-department.dto";
 import { JwtAuthGuard } from "../../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../../auth/guards/permissions.guard";
+import { Permissions } from "../../auth/decorators/permissions.decorator";
 
 @ApiTags("HRM - Departments")
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("departments")
 export class DepartmentsController {
   constructor(private readonly service: DepartmentsService) {}
 
   @ApiOperation({ summary: "Create department" })
+  @Permissions("departments:manage")
   @Post()
   create(@Body() dto: CreateDepartmentDto) {
     return this.service.create(dto);
@@ -41,12 +44,17 @@ export class DepartmentsController {
   }
 
   @ApiOperation({ summary: "Update department" })
+  @Permissions("departments:manage")
   @Patch(":id")
-  update(@Param("id", ParseIntPipe) id: number, @Body() dto: UpdateDepartmentDto) {
+  update(
+    @Param("id", ParseIntPipe) id: number,
+    @Body() dto: UpdateDepartmentDto,
+  ) {
     return this.service.update(id, dto);
   }
 
   @ApiOperation({ summary: "Delete department" })
+  @Permissions("departments:manage")
   @Delete(":id")
   remove(@Param("id", ParseIntPipe) id: number) {
     return this.service.remove(id);

@@ -13,19 +13,25 @@ export class PurchaseOrdersService {
     return this.prisma.$transaction(async (tx) => {
       let resolvedSupplierId: number | null = null;
       if (poData.supplierId) {
-        const supp = await tx.supplier.findUnique({ where: { id: poData.supplierId } });
+        const supp = await tx.supplier.findUnique({
+          where: { id: poData.supplierId },
+        });
         resolvedSupplierId = supp ? supp.id : null;
       }
 
       let resolvedBranchId: number | null = null;
       if (poData.branchId) {
-        const br = await tx.branch.findUnique({ where: { id: poData.branchId } });
+        const br = await tx.branch.findUnique({
+          where: { id: poData.branchId },
+        });
         resolvedBranchId = br ? br.id : null;
       }
 
       let resolvedWarehouseId: number | null = null;
       if (poData.warehouseId) {
-        const wh = await tx.warehouse.findUnique({ where: { id: poData.warehouseId } });
+        const wh = await tx.warehouse.findUnique({
+          where: { id: poData.warehouseId },
+        });
         resolvedWarehouseId = wh ? wh.id : null;
       }
 
@@ -36,11 +42,15 @@ export class PurchaseOrdersService {
           branchId: resolvedBranchId,
           warehouseId: resolvedWarehouseId,
           orderDate: new Date(poData.orderDate),
-          expectedDate: poData.expectedDate ? new Date(poData.expectedDate) : null,
+          expectedDate: poData.expectedDate
+            ? new Date(poData.expectedDate)
+            : null,
           items: {
             create: items.map((item) => ({
               productId: BigInt(item.productId),
-              productUnitId: item.productUnitId ? BigInt(item.productUnitId) : null,
+              productUnitId: item.productUnitId
+                ? BigInt(item.productUnitId)
+                : null,
               quantity: item.quantity,
               unitPrice: item.unitPrice,
               discount: item.discount || 0,
@@ -89,7 +99,9 @@ export class PurchaseOrdersService {
       data: {
         ...data,
         orderDate: data.orderDate ? new Date(data.orderDate) : undefined,
-        expectedDate: data.expectedDate ? new Date(data.expectedDate) : undefined,
+        expectedDate: data.expectedDate
+          ? new Date(data.expectedDate)
+          : undefined,
       },
       include: { items: { include: { product: true } }, supplier: true },
     });

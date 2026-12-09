@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException, ConflictException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+} from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateUnitDto } from "./dto/create-unit.dto";
 import { UpdateUnitDto } from "./dto/update-unit.dto";
@@ -23,7 +27,7 @@ export class UnitsService {
   async findAll() {
     return this.prisma.unit.findMany({
       where: { deletedAt: null },
-      orderBy: { id: 'desc' },
+      orderBy: { id: "desc" },
     });
   }
 
@@ -73,6 +77,23 @@ export class UnitsService {
 
     if (!item) {
       throw new NotFoundException(`Unit with ID ${id} not found`);
+    }
+
+    // A unit still used by products cannot be deleted: their bills and forms would lose the unit name
+    const inUse = await this.prisma.product.count({
+      where: {
+        deletedAt: null,
+        OR: [
+          { baseUnitId: id },
+          { subUnitId: id },
+          { productUnits: { some: { unitId: id, deletedAt: null } } },
+        ],
+      },
+    });
+    if (inUse > 0) {
+      throw new ConflictException(
+        `Unit "${item.name}" is used by ${inUse} product(s). Change their unit first.`,
+      );
     }
 
     return this.prisma.unit.update({

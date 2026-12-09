@@ -1,6 +1,14 @@
-import { IsString, IsInt, IsOptional, IsDateString, IsNumber, IsArray, ValidateNested } from 'class-validator';
-import { Type } from 'class-transformer';
-import { IsNumericId } from '../../../common/validators/is-numeric-id.validator';
+import {
+  IsString,
+  IsInt,
+  IsOptional,
+  IsDateString,
+  IsNumber,
+  IsArray,
+  ValidateNested,
+} from "class-validator";
+import { Type } from "class-transformer";
+import { IsNumericId } from "../../../common/validators/is-numeric-id.validator";
 
 export class PurchaseReturnItemDto {
   @IsNumericId()
@@ -35,6 +43,20 @@ export class CreatePurchaseReturnDto {
   @IsOptional()
   @IsString()
   returnNumber?: string;
+
+  /** Idempotency key: a retried request with the same key creates the return only once */
+  @IsOptional()
+  @IsString()
+  clientRequestId?: string;
+
+  /** Cash refunded now (optional); recorded as a payment so the cash book matches */
+  @IsOptional()
+  @IsNumber()
+  refundAmount?: number;
+
+  @IsOptional()
+  @IsString()
+  refundMethod?: string;
 
   @IsDateString()
   returnDate: string;

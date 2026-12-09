@@ -65,8 +65,13 @@ export class AuthController {
     return { success: true };
   }
 
-  @ApiOperation({ summary: "Register new tenant/user" })
+  // Public sign-up is disabled: data is not scoped per company, so a new
+  // account would see every company's records. Only a Super Admin may register.
+  @ApiBearerAuth()
+  @ApiOperation({ summary: "Register new tenant/user (Super Admin only)" })
   @ApiBody({ type: RegisterDto })
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("Super Admin")
   @Post("register")
   async register(@Body() body: RegisterDto) {
     return this.authService.register(body);

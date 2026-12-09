@@ -27,7 +27,6 @@ import { IncomesModule } from "./modules/incomes/incomes.module";
 import { BankingModule } from "./modules/banking/banking.module";
 import { ReportsModule } from "./modules/reports/reports.module";
 import { BillingModule } from "./modules/billing/billing.module";
-import { SyncModule } from "./modules/sync/sync.module";
 import { AuditModule } from "./modules/audit/audit.module";
 import { ThrottlerModule, ThrottlerGuard } from "@nestjs/throttler";
 import { APP_GUARD } from "@nestjs/core";
@@ -76,7 +75,9 @@ import { SettingsModule } from "./modules/settings/settings.module";
     BankingModule,
     ReportsModule,
     BillingModule,
-    SyncModule,
+    // SyncModule is intentionally not registered: /sync/push wrote raw client payloads into
+    // sales, payments and stock tables without auth or business rules (audit SEC-01).
+    // The mobile app syncs through the domain endpoints instead.
     AuditModule,
     ThrottlerModule.forRoot([
       {

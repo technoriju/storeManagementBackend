@@ -1,6 +1,14 @@
-import { Injectable, NotFoundException, ConflictException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+} from "@nestjs/common";
 import { PrismaService } from "../../../infrastructure/data-access/prisma/prisma.service";
-import { CreateLeaveTypeDto, CreateLeaveRequestDto, UpdateLeaveStatusDto } from "./dto/leave.dto";
+import {
+  CreateLeaveTypeDto,
+  CreateLeaveRequestDto,
+  UpdateLeaveStatusDto,
+} from "./dto/leave.dto";
 
 @Injectable()
 export class LeavesService {
@@ -13,7 +21,9 @@ export class LeavesService {
       where: { name: dto.name, deletedAt: null },
     });
     if (existing) {
-      throw new ConflictException(`Leave category "${dto.name}" already exists`);
+      throw new ConflictException(
+        `Leave category "${dto.name}" already exists`,
+      );
     }
 
     return this.prisma.leaveType.create({
@@ -48,7 +58,9 @@ export class LeavesService {
     }
 
     if (lt._count.leaveRequests > 0) {
-      throw new ConflictException(`Cannot delete leave type with existing applications`);
+      throw new ConflictException(
+        `Cannot delete leave type with existing applications`,
+      );
     }
 
     return this.prisma.leaveType.update({
@@ -116,7 +128,14 @@ export class LeavesService {
     return this.prisma.leaveRequest.findMany({
       where,
       include: {
-        employee: { select: { id: true, employeeCode: true, firstName: true, lastName: true } },
+        employee: {
+          select: {
+            id: true,
+            employeeCode: true,
+            firstName: true,
+            lastName: true,
+          },
+        },
         leaveType: { select: { id: true, name: true } },
       },
       orderBy: { id: "desc" },

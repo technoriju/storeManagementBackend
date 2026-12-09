@@ -10,15 +10,27 @@ import {
   Res,
   HttpCode,
   HttpStatus,
+  UseGuards,
 } from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
-import { ApiTags, ApiOperation, ApiConsumes, ApiBody } from "@nestjs/swagger";
+import {
+  ApiTags,
+  ApiOperation,
+  ApiConsumes,
+  ApiBody,
+  ApiBearerAuth,
+} from "@nestjs/swagger";
 import { Response } from "express";
 import { ReportsService } from "./reports.service";
 import { ExcelService } from "./excel.service";
 import { ReportFiltersDto } from "./dto/report-filters.dto";
+import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../auth/guards/permissions.guard";
+import { Permissions } from "../auth/decorators/permissions.decorator";
 
 @ApiTags("reports")
+@ApiBearerAuth()
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("reports")
 export class ReportsController {
   constructor(
@@ -50,6 +62,7 @@ export class ReportsController {
     res.end(buffer);
   }
 
+  @Permissions("products:create")
   @Post(["products/import", "import/products"])
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: "Import products catalogue from Excel file" })
@@ -215,7 +228,8 @@ export class ReportsController {
 
   @Get("trial-balance")
   @ApiOperation({
-    summary: "15b. Trial Balance (Ledgers, Debits, Credits, Balance Verification)",
+    summary:
+      "15b. Trial Balance (Ledgers, Debits, Credits, Balance Verification)",
   })
   async getTrialBalance(@Query() filters: ReportFiltersDto) {
     return this.reportsService.getTrialBalance(filters);
@@ -223,7 +237,8 @@ export class ReportsController {
 
   @Get("cash-flow")
   @ApiOperation({
-    summary: "15c. Cash Flow Statement (Operating Inflows, Outflows, Net Cash Flow)",
+    summary:
+      "15c. Cash Flow Statement (Operating Inflows, Outflows, Net Cash Flow)",
   })
   async getCashFlow(@Query() filters: ReportFiltersDto) {
     return this.reportsService.getCashFlow(filters);
@@ -239,7 +254,8 @@ export class ReportsController {
 
   @Get(["products", "product"])
   @ApiOperation({
-    summary: "17. Product Report with SKU sales, cost, profit margins and stock",
+    summary:
+      "17. Product Report with SKU sales, cost, profit margins and stock",
   })
   async getProductReport(@Query() filters: ReportFiltersDto) {
     return this.reportsService.getProductReport(filters);
@@ -247,7 +263,8 @@ export class ReportsController {
 
   @Get(["annual", "annual-report"])
   @ApiOperation({
-    summary: "18. Annual Report with 12-month summary of turnover, profit and expenses",
+    summary:
+      "18. Annual Report with 12-month summary of turnover, profit and expenses",
   })
   async getAnnualReport(@Query() filters: ReportFiltersDto) {
     return this.reportsService.getAnnualReport(filters);

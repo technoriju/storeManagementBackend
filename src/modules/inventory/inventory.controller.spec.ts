@@ -35,7 +35,10 @@ describe("InventoryController", () => {
   });
 
   it("should call getStocks on getStocksRoute()", async () => {
-    mockInventoryService.getStocks.mockResolvedValue({ items: [], summary: {} });
+    mockInventoryService.getStocks.mockResolvedValue({
+      items: [],
+      summary: {},
+    });
     const res = await controller.getStocksRoute({});
     expect(service.getStocks).toHaveBeenCalledWith({});
     expect(res).toEqual({ items: [], summary: {} });
@@ -44,8 +47,8 @@ describe("InventoryController", () => {
   it("should call addStock on addStock()", async () => {
     const dto = { productId: 1, quantity: 15, reason: "Restock" };
     mockInventoryService.addStock.mockResolvedValue({ success: true });
-    const res = await controller.addStock(dto);
-    expect(service.addStock).toHaveBeenCalledWith(dto);
+    const res = await controller.addStock(dto, { user: { id: 7 } });
+    expect(service.addStock).toHaveBeenCalledWith(dto, 7);
     expect(res).toEqual({ success: true });
   });
 
@@ -56,8 +59,8 @@ describe("InventoryController", () => {
       quantity: 50,
     };
     mockInventoryService.adjustStock.mockResolvedValue({ success: true });
-    const res = await controller.adjustStock(dto);
-    expect(service.adjustStock).toHaveBeenCalledWith(dto);
+    const res = await controller.adjustStock(dto, { user: { id: 7 } });
+    expect(service.adjustStock).toHaveBeenCalledWith(dto, 7);
     expect(res).toEqual({ success: true });
   });
 

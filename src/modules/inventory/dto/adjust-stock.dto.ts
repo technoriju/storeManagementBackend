@@ -19,24 +19,43 @@ export class AdjustStockDto {
   warehouseId?: string | number;
 
   @ApiProperty({
-    description: "Type of adjustment: ADD (increase), SUBTRACT (decrease), or SET (recount/overwrite)",
+    description:
+      "Type of adjustment: ADD (increase), SUBTRACT (decrease), or SET (recount/overwrite)",
     enum: StockAdjustmentType,
     example: StockAdjustmentType.SET,
   })
   @IsEnum(StockAdjustmentType)
   adjustmentType: StockAdjustmentType;
 
-  @ApiProperty({ description: "Quantity value for adjustment", example: 50, minimum: 0 })
+  @ApiProperty({
+    description: "Quantity value for adjustment",
+    example: 50,
+    minimum: 0,
+  })
   @IsNumber()
   @Min(0)
   quantity: number;
 
-  @ApiPropertyOptional({ description: "Reason for adjustment", example: "Damaged goods / Physical audit" })
+  @ApiPropertyOptional({
+    description: "Reason for adjustment",
+    example: "Damaged goods / Physical audit",
+  })
   @IsOptional()
   @IsString()
   reason?: string;
 
-  @ApiPropertyOptional({ description: "Optional notes", example: "Quarterly stock audit reconciliation" })
+  @ApiPropertyOptional({
+    description:
+      "Idempotency key: a retried request with the same key is applied only once",
+  })
+  @IsOptional()
+  @IsString()
+  clientRequestId?: string;
+
+  @ApiPropertyOptional({
+    description: "Optional notes",
+    example: "Quarterly stock audit reconciliation",
+  })
   @IsOptional()
   @IsString()
   notes?: string;

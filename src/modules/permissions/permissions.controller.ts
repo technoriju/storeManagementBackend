@@ -1,5 +1,10 @@
 import { Controller, Get, UseGuards } from "@nestjs/common";
-import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse } from "@nestjs/swagger";
+import {
+  ApiTags,
+  ApiOperation,
+  ApiBearerAuth,
+  ApiResponse,
+} from "@nestjs/swagger";
 import { PermissionsService } from "./permissions.service";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
 
@@ -11,7 +16,10 @@ export class PermissionsController {
   constructor(private readonly permissionsService: PermissionsService) {}
 
   @ApiOperation({ summary: "Get all permissions with module metadata" })
-  @ApiResponse({ status: 200, description: "List of all active system permissions" })
+  @ApiResponse({
+    status: 200,
+    description: "List of all active system permissions",
+  })
   @Get()
   findAll() {
     return this.permissionsService.findAll();

@@ -26,10 +26,12 @@ import {
   ChangePasswordDto,
 } from "./dto/users.dto";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../auth/guards/permissions.guard";
+import { Permissions } from "../auth/decorators/permissions.decorator";
 
 @ApiTags("Users")
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("users")
 export class UsersController {
   constructor(private readonly usersService: UsersService) {}
@@ -43,7 +45,10 @@ export class UsersController {
   }
 
   @ApiOperation({ summary: "Get user by ID" })
-  @ApiResponse({ status: 200, description: "User details with role and branch" })
+  @ApiResponse({
+    status: 200,
+    description: "User details with role and branch",
+  })
   @Get(":id")
   findOne(@Param("id", ParseIntPipe) id: number) {
     return this.usersService.findOne(id);
@@ -51,6 +56,7 @@ export class UsersController {
 
   @ApiOperation({ summary: "Create a new user" })
   @ApiResponse({ status: 201, description: "User successfully created" })
+  @Permissions("users:manage")
   @Post()
   create(@Body() dto: CreateUserDto) {
     return this.usersService.create(dto);
@@ -58,16 +64,15 @@ export class UsersController {
 
   @ApiOperation({ summary: "Update user profile / assignments" })
   @ApiResponse({ status: 200, description: "User successfully updated" })
+  @Permissions("users:manage")
   @Put(":id")
-  update(
-    @Param("id", ParseIntPipe) id: number,
-    @Body() dto: UpdateUserDto,
-  ) {
+  update(@Param("id", ParseIntPipe) id: number, @Body() dto: UpdateUserDto) {
     return this.usersService.update(id, dto);
   }
 
   @ApiOperation({ summary: "Toggle user active status" })
   @ApiResponse({ status: 200, description: "Status successfully updated" })
+  @Permissions("users:manage")
   @Patch(":id/status")
   toggleStatus(
     @Param("id", ParseIntPipe) id: number,
@@ -78,6 +83,7 @@ export class UsersController {
 
   @ApiOperation({ summary: "Change user password" })
   @ApiResponse({ status: 200, description: "Password updated successfully" })
+  @Permissions("users:manage")
   @Patch(":id/password")
   changePassword(
     @Param("id", ParseIntPipe) id: number,
@@ -88,6 +94,7 @@ export class UsersController {
 
   @ApiOperation({ summary: "Delete user (soft delete)" })
   @ApiResponse({ status: 200, description: "User deleted successfully" })
+  @Permissions("users:manage")
   @Delete(":id")
   remove(@Param("id", ParseIntPipe) id: number) {
     return this.usersService.remove(id);

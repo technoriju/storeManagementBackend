@@ -52,7 +52,10 @@ export class CreatePayrollDto {
   @IsOptional()
   netSalary?: number;
 
-  @ApiPropertyOptional({ description: "Voucher status: PENDING | GENERATED | PAID", default: "GENERATED" })
+  @ApiPropertyOptional({
+    description: "Voucher status: PENDING | GENERATED | PAID",
+    default: "GENERATED",
+  })
   @IsString()
   @IsOptional()
   status?: string;
@@ -74,7 +77,10 @@ export class MarkPayrollPaidDto {
   @IsOptional()
   paymentDate?: string;
 
-  @ApiPropertyOptional({ description: "Payment method: BANK_TRANSFER | CASH | CHEQUE", default: "BANK_TRANSFER" })
+  @ApiPropertyOptional({
+    description: "Payment method: BANK_TRANSFER | CASH | CHEQUE",
+    default: "BANK_TRANSFER",
+  })
   @IsString()
   @IsOptional()
   paymentMethod?: string;

@@ -1,4 +1,8 @@
 import { Injectable, Logger } from "@nestjs/common";
+import {
+  lineBaseQuantity,
+  POSTED_STATUS_VALUES,
+} from "../inventory/stock-ledger.helper";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { ReportFiltersDto } from "./dto/report-filters.dto";
 
@@ -283,8 +287,10 @@ export class ReportsService {
     );
     const dateRange = this.parseDateRange(filters.startDate, filters.endDate);
 
+    // Only posted sales are revenue (audit RPT-01 / SAL-08)
     const salesWhere: any = {
       deletedAt: null,
+      status: { in: POSTED_STATUS_VALUES },
       ...(dateRange && { saleDate: dateRange }),
       ...(filters.branchId && { branchId: filters.branchId }),
       ...(filters.warehouseId && { warehouseId: filters.warehouseId }),
@@ -296,103 +302,110 @@ export class ReportsService {
       ...(filters.branchId && { branchId: filters.branchId }),
     };
 
-    // Aggregate sales and expenses
-    const [salesAgg, expensesAgg, totalSalesRecords] = await Promise.all([
-      this.prisma.sale.aggregate({
+    const [allSales, expensesAgg] = await Promise.all([
+      this.prisma.sale.findMany({
         where: salesWhere,
-        _count: { id: true },
-        _sum: {
-          subTotal: true,
-          grandTotal: true,
-          taxTotal: true,
-          discountTotal: true,
+        orderBy: { saleDate: "desc" },
+        include: {
+          customer: { select: { name: true } },
+          items: {
+            where: { deletedAt: null },
+            include: {
+              productUnit: true,
+              product: { include: { prices: true } },
+            },
+          },
+          returns: {
+            where: { deletedAt: null },
+            include: { items: { where: { deletedAt: null } } },
+          },
         },
       }),
       this.prisma.expense.aggregate({
         where: expenseWhere,
         _sum: { amount: true },
       }),
-      this.prisma.sale.count({ where: salesWhere }),
     ]);
 
-    // Fetch paginated sales with items and products to calculate COGS & profit
-    const sales = await this.prisma.sale.findMany({
-      where: salesWhere,
-      skip,
-      take: limit,
-      orderBy: { saleDate: "desc" },
-      include: {
-        customer: { select: { name: true } },
-        items: {
-          include: {
-            productUnit: true,
-            product: {
-              include: {
-                prices: true,
-              },
-            },
-          },
-        },
-      },
-    });
+    // Legacy estimate for lines sold before cost was stored on the line
+    const estimateLineCost = (item: any): number => {
+      const qty = this.toNumber(item.quantity, 4);
+      const purchasePrice =
+        item.product?.averageCost ||
+        item.product?.purchasePrice ||
+        item.product?.prices?.find((p: any) => p.priceType === "PURCHASE")
+          ?.price;
+      let unitCost = purchasePrice
+        ? this.toNumber(purchasePrice)
+        : this.toNumber(item.unitPrice) * 0.7;
+      if (item.productUnit && item.productUnit.conversionFactor) {
+        const factor = Number(item.productUnit.conversionFactor);
+        if (factor > 0 && factor !== 1) unitCost = unitCost * factor;
+      }
+      return qty * unitCost;
+    };
+    // Stored cost of goods (baseQuantity x average cost at the time of sale) when available
+    const lineCost = (item: any): number =>
+      item.costAmount !== null && item.costAmount !== undefined
+        ? Number(item.costAmount)
+        : estimateLineCost(item);
 
-    // Calculate item costs and profit
-    const formattedData = sales.map((sale) => {
-      const revenue = this.toNumber(sale.grandTotal);
-      let estimatedCost = 0;
+    let estimatedLines = 0;
+    const rows = allSales.map((sale: any) => {
+      // Revenue excludes tax collected for the government
+      const gross = this.toNumber(sale.grandTotal);
+      const tax = this.toNumber(sale.taxTotal);
+      let cost = 0;
+      const costPerBase = new Map<string, { cost: number; base: number }>();
+      for (const item of sale.items) {
+        if (item.costAmount === null || item.costAmount === undefined)
+          estimatedLines++;
+        const c = lineCost(item);
+        cost += c;
+        const k = item.productId.toString();
+        const e = costPerBase.get(k) || { cost: 0, base: 0 };
+        e.cost += c;
+        e.base += lineBaseQuantity(item);
+        costPerBase.set(k, e);
+      }
 
-      sale.items.forEach((item) => {
-        const qty = this.toNumber(item.quantity, 4);
-        const purchasePrice =
-          item.product?.purchasePrice ||
-          item.product?.prices?.find((p) => p.priceType === "PURCHASE")?.price;
-        let unitCost = purchasePrice
-          ? this.toNumber(purchasePrice)
-          : this.toNumber(item.unitPrice) * 0.7;
-
-        // Apply conversion factor if sold in sub-unit (e.g. 1 Box = 10 Pcs -> unitCost for Pcs = BoxCost / 10)
-        if (item.productUnit && item.productUnit.conversionFactor) {
-          const factor = Number(item.productUnit.conversionFactor);
-          if (factor > 0 && factor !== 1) {
-            unitCost = unitCost * factor;
-          }
-        } else if (item.product?.conversionRate && Number(item.product.conversionRate) > 1) {
-          if (
-            item.productUnitId &&
-            item.product.defaultSalesUnitId &&
-            String(item.productUnitId) === String(item.product.defaultSalesUnitId)
-          ) {
-            unitCost = unitCost / Number(item.product.conversionRate);
-          }
+      // Returns reduce both revenue (net of their tax) and cost of goods
+      let returnedRevenue = 0;
+      let returnedCost = 0;
+      for (const r of sale.returns || []) {
+        returnedRevenue +=
+          this.toNumber(r.totalAmount) - this.toNumber(r.taxTotal);
+        for (const ri of r.items || []) {
+          const e = costPerBase.get(ri.productId.toString());
+          if (e && e.base > 0)
+            returnedCost += (e.cost / e.base) * lineBaseQuantity(ri);
         }
-        estimatedCost += qty * unitCost;
-      });
+      }
 
+      const revenue = Number((gross - tax - returnedRevenue).toFixed(2));
+      const estimatedCost = Number((cost - returnedCost).toFixed(2));
       const grossProfit = Number((revenue - estimatedCost).toFixed(2));
-      const margin =
-        revenue > 0 ? Number(((grossProfit / revenue) * 100).toFixed(2)) : 0;
-
       return {
         id: sale.id,
         invoiceNumber: sale.invoiceNumber,
         saleDate: sale.saleDate,
         customerName: sale.customer?.name || "Walk-in",
         revenue,
-        estimatedCost: Number(estimatedCost.toFixed(2)),
+        taxCollected: tax,
+        returns: Number(returnedRevenue.toFixed(2)),
+        estimatedCost,
         grossProfit,
-        profitMargin: margin,
+        profitMargin:
+          revenue > 0 ? Number(((grossProfit / revenue) * 100).toFixed(2)) : 0,
       };
     });
 
-    const totalRevenue = this.toNumber(salesAgg._sum.grandTotal);
-    // Approximate overall COGS from paginated sample ratio or items
-    const sampleRevenue = formattedData.reduce((acc, s) => acc + s.revenue, 0);
-    const sampleCost = formattedData.reduce(
-      (acc, s) => acc + s.estimatedCost,
-      0,
+    const totalRevenue = Number(
+      rows.reduce((a, r) => a + r.revenue, 0).toFixed(2),
     );
-    const costRatio = sampleRevenue > 0 ? sampleCost / sampleRevenue : 0.7;
-    const totalCOGS = Number((totalRevenue * costRatio).toFixed(2));
+    const totalCOGS = Number(
+      rows.reduce((a, r) => a + r.estimatedCost, 0).toFixed(2),
+    );
     const grossProfit = Number((totalRevenue - totalCOGS).toFixed(2));
     const totalExpenses = this.toNumber(expensesAgg._sum.amount);
     const netProfit = Number((grossProfit - totalExpenses).toFixed(2));
@@ -400,7 +413,14 @@ export class ReportsService {
     return {
       summary: {
         totalRevenue,
+        taxCollected: Number(
+          rows.reduce((a, r) => a + r.taxCollected, 0).toFixed(2),
+        ),
+        totalReturns: Number(
+          rows.reduce((a, r) => a + r.returns, 0).toFixed(2),
+        ),
         costOfGoodsSold: totalCOGS,
+        estimatedCostLines: estimatedLines,
         grossProfit,
         grossProfitMargin:
           totalRevenue > 0
@@ -416,10 +436,10 @@ export class ReportsService {
       pagination: {
         page,
         limit,
-        totalPages: Math.ceil(totalSalesRecords / limit),
-        totalRecords: totalSalesRecords,
+        totalPages: Math.ceil(rows.length / limit),
+        totalRecords: rows.length,
       },
-      data: formattedData,
+      data: rows.slice(skip, skip + limit),
     };
   }
 
@@ -505,8 +525,8 @@ export class ReportsService {
         quantity <= 0
           ? "OUT_OF_STOCK"
           : quantity <= lowThreshold
-          ? "LOW_STOCK"
-          : "IN_STOCK";
+            ? "LOW_STOCK"
+            : "IN_STOCK";
 
       return {
         id: b.id,
@@ -727,7 +747,10 @@ export class ReportsService {
 
       // Include standalone payments received from this customer
       customer.payments?.forEach((p) => {
-        if (!linkedPaymentIds.has(String(p.id)) && (!p.type || p.type.toLowerCase() === "receive")) {
+        if (
+          !linkedPaymentIds.has(String(p.id)) &&
+          (!p.type || p.type.toLowerCase() === "receive")
+        ) {
           totalPaid += this.toNumber(p.amount);
         }
       });
@@ -867,7 +890,10 @@ export class ReportsService {
 
       // Include standalone payments made to this supplier
       supplier.payments?.forEach((p) => {
-        if (!linkedPaymentIds.has(String(p.id)) && (!p.type || p.type.toLowerCase() === "pay")) {
+        if (
+          !linkedPaymentIds.has(String(p.id)) &&
+          (!p.type || p.type.toLowerCase() === "pay")
+        ) {
           totalPaid += this.toNumber(p.amount);
         }
       });
@@ -877,7 +903,9 @@ export class ReportsService {
         supplier.outstandingBalance !== null
           ? Number(this.toNumber(supplier.outstandingBalance).toFixed(2))
           : Number(
-              Math.max(0, totalPurchased - totalPaid - totalReturned).toFixed(2),
+              Math.max(0, totalPurchased - totalPaid - totalReturned).toFixed(
+                2,
+              ),
             );
       if (outstanding > 0) suppliersWithDue++;
 
@@ -1135,7 +1163,7 @@ export class ReportsService {
     };
   }
 
-    // ==========================================
+  // ==========================================
   // 9b. INCOME REPORT
   // ==========================================
   async getIncomeReport(filters: ReportFiltersDto) {
@@ -1754,7 +1782,10 @@ export class ReportsService {
 
     let inventoryValuation = 0;
     products.forEach((p) => {
-      const totalQty = p.stockBalances.reduce((sum, sb) => sum + Number(sb.quantity || 0), 0);
+      const totalQty = p.stockBalances.reduce(
+        (sum, sb) => sum + Number(sb.quantity || 0),
+        0,
+      );
       const unitCost = Number(p.purchasePrice || 0);
       if (totalQty > 0 && unitCost > 0) {
         inventoryValuation += totalQty * unitCost;
@@ -1796,7 +1827,9 @@ export class ReportsService {
     const totalCashIn = this.toNumber(paymentsInAgg._sum.amount);
     const totalCashOut = this.toNumber(paymentsOutAgg._sum.amount);
     const totalExpenses = this.toNumber(expensesAgg._sum.amount);
-    const netCashAndBank = Number(Math.max(0, totalCashIn - totalCashOut - totalExpenses).toFixed(2));
+    const netCashAndBank = Number(
+      Math.max(0, totalCashIn - totalCashOut - totalExpenses).toFixed(2),
+    );
 
     // C. Accounts Receivable (Customer Outstanding)
     const salesAgg = await this.prisma.sale.aggregate({
@@ -1814,7 +1847,9 @@ export class ReportsService {
     });
 
     const accountsReceivable = this.toNumber(salesAgg._sum.due);
-    const totalCurrentAssets = Number((inventoryValuation + netCashAndBank + accountsReceivable).toFixed(2));
+    const totalCurrentAssets = Number(
+      (inventoryValuation + netCashAndBank + accountsReceivable).toFixed(2),
+    );
 
     // 2. LIABILITIES
     // A. Accounts Payable (Supplier Outstanding)
@@ -1836,7 +1871,9 @@ export class ReportsService {
     const totalCurrentLiabilities = accountsPayable;
 
     // 3. EQUITY / NET WORTH
-    const netWorkingCapital = Number((totalCurrentAssets - totalCurrentLiabilities).toFixed(2));
+    const netWorkingCapital = Number(
+      (totalCurrentAssets - totalCurrentLiabilities).toFixed(2),
+    );
 
     return {
       asOfDate: filters.endDate || new Date().toISOString().slice(0, 10),
@@ -1846,22 +1883,92 @@ export class ReportsService {
         netEquity: netWorkingCapital,
       },
       statement: [
-        { section: "ASSETS", item: "Inventory Valuation", amount: inventoryValuation, type: "Current Asset" },
-        { section: "ASSETS", item: "Cash & Bank Balances", amount: netCashAndBank, type: "Current Asset" },
-        { section: "ASSETS", item: "Accounts Receivable (Customer Dues)", amount: accountsReceivable, type: "Current Asset" },
-        { section: "ASSETS", item: "TOTAL CURRENT ASSETS", amount: totalCurrentAssets, type: "Subtotal" },
-        { section: "LIABILITIES", item: "Accounts Payable (Supplier Dues)", amount: accountsPayable, type: "Current Liability" },
-        { section: "LIABILITIES", item: "TOTAL LIABILITIES", amount: totalCurrentLiabilities, type: "Subtotal" },
-        { section: "EQUITY", item: "Net Working Capital (Assets - Liabilities)", amount: netWorkingCapital, type: "Equity" },
+        {
+          section: "ASSETS",
+          item: "Inventory Valuation",
+          amount: inventoryValuation,
+          type: "Current Asset",
+        },
+        {
+          section: "ASSETS",
+          item: "Cash & Bank Balances",
+          amount: netCashAndBank,
+          type: "Current Asset",
+        },
+        {
+          section: "ASSETS",
+          item: "Accounts Receivable (Customer Dues)",
+          amount: accountsReceivable,
+          type: "Current Asset",
+        },
+        {
+          section: "ASSETS",
+          item: "TOTAL CURRENT ASSETS",
+          amount: totalCurrentAssets,
+          type: "Subtotal",
+        },
+        {
+          section: "LIABILITIES",
+          item: "Accounts Payable (Supplier Dues)",
+          amount: accountsPayable,
+          type: "Current Liability",
+        },
+        {
+          section: "LIABILITIES",
+          item: "TOTAL LIABILITIES",
+          amount: totalCurrentLiabilities,
+          type: "Subtotal",
+        },
+        {
+          section: "EQUITY",
+          item: "Net Working Capital (Assets - Liabilities)",
+          amount: netWorkingCapital,
+          type: "Equity",
+        },
       ],
       data: [
-        { category: "ASSETS", item: "Inventory Valuation", amount: inventoryValuation, type: "Current Asset" },
-        { category: "ASSETS", item: "Cash & Bank Balances", amount: netCashAndBank, type: "Current Asset" },
-        { category: "ASSETS", item: "Accounts Receivable (Customer Dues)", amount: accountsReceivable, type: "Current Asset" },
-        { category: "ASSETS", item: "TOTAL CURRENT ASSETS", amount: totalCurrentAssets, type: "Total" },
-        { category: "LIABILITIES", item: "Accounts Payable (Supplier Dues)", amount: accountsPayable, type: "Current Liability" },
-        { category: "LIABILITIES", item: "TOTAL LIABILITIES", amount: totalCurrentLiabilities, type: "Total" },
-        { category: "EQUITY", item: "Net Working Capital (Assets - Liabilities)", amount: netWorkingCapital, type: "Equity" },
+        {
+          category: "ASSETS",
+          item: "Inventory Valuation",
+          amount: inventoryValuation,
+          type: "Current Asset",
+        },
+        {
+          category: "ASSETS",
+          item: "Cash & Bank Balances",
+          amount: netCashAndBank,
+          type: "Current Asset",
+        },
+        {
+          category: "ASSETS",
+          item: "Accounts Receivable (Customer Dues)",
+          amount: accountsReceivable,
+          type: "Current Asset",
+        },
+        {
+          category: "ASSETS",
+          item: "TOTAL CURRENT ASSETS",
+          amount: totalCurrentAssets,
+          type: "Total",
+        },
+        {
+          category: "LIABILITIES",
+          item: "Accounts Payable (Supplier Dues)",
+          amount: accountsPayable,
+          type: "Current Liability",
+        },
+        {
+          category: "LIABILITIES",
+          item: "TOTAL LIABILITIES",
+          amount: totalCurrentLiabilities,
+          type: "Total",
+        },
+        {
+          category: "EQUITY",
+          item: "Net Working Capital (Assets - Liabilities)",
+          amount: netWorkingCapital,
+          type: "Equity",
+        },
       ],
     };
   }
@@ -1887,11 +1994,17 @@ export class ReportsService {
         _sum: { grandTotal: true, due: true },
       }),
       this.prisma.purchase.aggregate({
-        where: { deletedAt: null, ...(dateRange && { purchaseDate: dateRange }) },
+        where: {
+          deletedAt: null,
+          ...(dateRange && { purchaseDate: dateRange }),
+        },
         _sum: { grandTotal: true, due: true },
       }),
       this.prisma.expense.aggregate({
-        where: { deletedAt: null, ...(dateRange && { expenseDate: dateRange }) },
+        where: {
+          deletedAt: null,
+          ...(dateRange && { expenseDate: dateRange }),
+        },
         _sum: { amount: true },
       }),
       this.prisma.income.aggregate({
@@ -1899,11 +2012,19 @@ export class ReportsService {
         _sum: { amount: true },
       }),
       this.prisma.payment.aggregate({
-        where: { deletedAt: null, type: "receive", ...(dateRange && { paymentDate: dateRange }) },
+        where: {
+          deletedAt: null,
+          type: "receive",
+          ...(dateRange && { paymentDate: dateRange }),
+        },
         _sum: { amount: true },
       }),
       this.prisma.payment.aggregate({
-        where: { deletedAt: null, type: "pay", ...(dateRange && { paymentDate: dateRange }) },
+        where: {
+          deletedAt: null,
+          type: "pay",
+          ...(dateRange && { paymentDate: dateRange }),
+        },
         _sum: { amount: true },
       }),
       this.prisma.bankAccount.findMany({
@@ -1917,7 +2038,10 @@ export class ReportsService {
 
     let inventoryValuation = 0;
     products.forEach((p) => {
-      const qty = p.stockBalances.reduce((sum, b) => sum + Number(b.quantity || 0), 0);
+      const qty = p.stockBalances.reduce(
+        (sum, b) => sum + Number(b.quantity || 0),
+        0,
+      );
       const cost = Number(p.purchasePrice || 0);
       if (qty > 0 && cost > 0) inventoryValuation += qty * cost;
     });
@@ -1929,25 +2053,85 @@ export class ReportsService {
     const accountsReceivable = this.toNumber(salesAgg._sum.due);
     const accountsPayable = this.toNumber(purchasesAgg._sum.due);
 
-    let totalBankAndCash = bankAccounts.reduce((sum, b) => sum + Number(b.currentBalance || 0), 0);
+    let totalBankAndCash = bankAccounts.reduce(
+      (sum, b) => sum + Number(b.currentBalance || 0),
+      0,
+    );
     if (totalBankAndCash === 0) {
-      const netCash = Math.max(0, this.toNumber(paymentsInAgg._sum.amount) - this.toNumber(paymentsOutAgg._sum.amount) - expensesTotal);
+      const netCash = Math.max(
+        0,
+        this.toNumber(paymentsInAgg._sum.amount) -
+          this.toNumber(paymentsOutAgg._sum.amount) -
+          expensesTotal,
+      );
       totalBankAndCash = netCash;
     }
 
     const rows = [
-      { accountCode: "1001", accountName: "Cash & Bank Balances", classification: "Current Asset", debit: Number(totalBankAndCash.toFixed(2)), credit: 0 },
-      { accountCode: "1002", accountName: "Accounts Receivable (Customer Dues)", classification: "Current Asset", debit: Number(accountsReceivable.toFixed(2)), credit: 0 },
-      { accountCode: "1003", accountName: "Inventory / Stock on Hand", classification: "Current Asset", debit: Number(inventoryValuation.toFixed(2)), credit: 0 },
-      { accountCode: "2001", accountName: "Accounts Payable (Supplier Dues)", classification: "Current Liability", debit: 0, credit: Number(accountsPayable.toFixed(2)) },
-      { accountCode: "4001", accountName: "Sales Revenue", classification: "Revenue", debit: 0, credit: Number(salesTotal.toFixed(2)) },
-      { accountCode: "4002", accountName: "Other Operating Income", classification: "Revenue", debit: 0, credit: Number(incomesTotal.toFixed(2)) },
-      { accountCode: "5001", accountName: "Purchases & Direct Goods", classification: "Direct Expense", debit: Number(purchasesTotal.toFixed(2)), credit: 0 },
-      { accountCode: "5002", accountName: "Operating Expenses (Overheads)", classification: "Indirect Expense", debit: Number(expensesTotal.toFixed(2)), credit: 0 },
+      {
+        accountCode: "1001",
+        accountName: "Cash & Bank Balances",
+        classification: "Current Asset",
+        debit: Number(totalBankAndCash.toFixed(2)),
+        credit: 0,
+      },
+      {
+        accountCode: "1002",
+        accountName: "Accounts Receivable (Customer Dues)",
+        classification: "Current Asset",
+        debit: Number(accountsReceivable.toFixed(2)),
+        credit: 0,
+      },
+      {
+        accountCode: "1003",
+        accountName: "Inventory / Stock on Hand",
+        classification: "Current Asset",
+        debit: Number(inventoryValuation.toFixed(2)),
+        credit: 0,
+      },
+      {
+        accountCode: "2001",
+        accountName: "Accounts Payable (Supplier Dues)",
+        classification: "Current Liability",
+        debit: 0,
+        credit: Number(accountsPayable.toFixed(2)),
+      },
+      {
+        accountCode: "4001",
+        accountName: "Sales Revenue",
+        classification: "Revenue",
+        debit: 0,
+        credit: Number(salesTotal.toFixed(2)),
+      },
+      {
+        accountCode: "4002",
+        accountName: "Other Operating Income",
+        classification: "Revenue",
+        debit: 0,
+        credit: Number(incomesTotal.toFixed(2)),
+      },
+      {
+        accountCode: "5001",
+        accountName: "Purchases & Direct Goods",
+        classification: "Direct Expense",
+        debit: Number(purchasesTotal.toFixed(2)),
+        credit: 0,
+      },
+      {
+        accountCode: "5002",
+        accountName: "Operating Expenses (Overheads)",
+        classification: "Indirect Expense",
+        debit: Number(expensesTotal.toFixed(2)),
+        credit: 0,
+      },
     ];
 
-    const totalDebit = Number(rows.reduce((sum, r) => sum + r.debit, 0).toFixed(2));
-    const totalCredit = Number(rows.reduce((sum, r) => sum + r.credit, 0).toFixed(2));
+    const totalDebit = Number(
+      rows.reduce((sum, r) => sum + r.debit, 0).toFixed(2),
+    );
+    const totalCredit = Number(
+      rows.reduce((sum, r) => sum + r.credit, 0).toFixed(2),
+    );
     const difference = Number(Math.abs(totalDebit - totalCredit).toFixed(2));
     const isBalanced = difference === 0;
 
@@ -1980,12 +2164,20 @@ export class ReportsService {
       transfers,
     ] = await Promise.all([
       this.prisma.payment.aggregate({
-        where: { deletedAt: null, type: "receive", ...(dateRange && { paymentDate: dateRange }) },
+        where: {
+          deletedAt: null,
+          type: "receive",
+          ...(dateRange && { paymentDate: dateRange }),
+        },
         _sum: { amount: true },
         _count: { id: true },
       }),
       this.prisma.payment.aggregate({
-        where: { deletedAt: null, type: "pay", ...(dateRange && { paymentDate: dateRange }) },
+        where: {
+          deletedAt: null,
+          type: "pay",
+          ...(dateRange && { paymentDate: dateRange }),
+        },
         _sum: { amount: true },
         _count: { id: true },
       }),
@@ -1994,11 +2186,17 @@ export class ReportsService {
         _sum: { paid: true },
       }),
       this.prisma.purchase.aggregate({
-        where: { deletedAt: null, ...(dateRange && { purchaseDate: dateRange }) },
+        where: {
+          deletedAt: null,
+          ...(dateRange && { purchaseDate: dateRange }),
+        },
         _sum: { paid: true },
       }),
       this.prisma.expense.aggregate({
-        where: { deletedAt: null, ...(dateRange && { expenseDate: dateRange }) },
+        where: {
+          deletedAt: null,
+          ...(dateRange && { expenseDate: dateRange }),
+        },
         _sum: { amount: true },
         _count: { id: true },
       }),
@@ -2009,8 +2207,14 @@ export class ReportsService {
       }),
       this.prisma.bankAccount.findMany({ where: { deletedAt: null } }),
       this.prisma.moneyTransfer.findMany({
-        where: { deletedAt: null, ...(dateRange && { transferDate: dateRange }) },
-        include: { fromAccount: { select: { accountName: true } }, toAccount: { select: { accountName: true } } },
+        where: {
+          deletedAt: null,
+          ...(dateRange && { transferDate: dateRange }),
+        },
+        include: {
+          fromAccount: { select: { accountName: true } },
+          toAccount: { select: { accountName: true } },
+        },
         orderBy: { transferDate: "desc" },
       }),
     ]);
@@ -2018,20 +2222,44 @@ export class ReportsService {
     const customerPayments = this.toNumber(paymentsInAgg._sum.amount);
     const salesCash = this.toNumber(salesPaidAgg._sum.paid);
     const otherIncomes = this.toNumber(incomesAgg._sum.amount);
-    const totalInflow = Number((Math.max(customerPayments, salesCash) + otherIncomes).toFixed(2));
+    const totalInflow = Number(
+      (Math.max(customerPayments, salesCash) + otherIncomes).toFixed(2),
+    );
 
     const supplierPayments = this.toNumber(paymentsOutAgg._sum.amount);
     const purchasesCash = this.toNumber(purchasesPaidAgg._sum.paid);
     const expensesTotal = this.toNumber(expensesAgg._sum.amount);
-    const totalOutflow = Number((Math.max(supplierPayments, purchasesCash) + expensesTotal).toFixed(2));
+    const totalOutflow = Number(
+      (Math.max(supplierPayments, purchasesCash) + expensesTotal).toFixed(2),
+    );
 
     const netCashFlow = Number((totalInflow - totalOutflow).toFixed(2));
 
     const breakdown = [
-      { category: "OPERATING INFLOW", title: "Customer Collections & Sales Inflow", amount: Math.max(customerPayments, salesCash), type: "INFLOW" },
-      { category: "OPERATING INFLOW", title: "Miscellaneous & Other Income", amount: otherIncomes, type: "INFLOW" },
-      { category: "OPERATING OUTFLOW", title: "Vendor & Purchase Outflow", amount: Math.max(supplierPayments, purchasesCash), type: "OUTFLOW" },
-      { category: "OPERATING OUTFLOW", title: "Operating Expenses & Overheads", amount: expensesTotal, type: "OUTFLOW" },
+      {
+        category: "OPERATING INFLOW",
+        title: "Customer Collections & Sales Inflow",
+        amount: Math.max(customerPayments, salesCash),
+        type: "INFLOW",
+      },
+      {
+        category: "OPERATING INFLOW",
+        title: "Miscellaneous & Other Income",
+        amount: otherIncomes,
+        type: "INFLOW",
+      },
+      {
+        category: "OPERATING OUTFLOW",
+        title: "Vendor & Purchase Outflow",
+        amount: Math.max(supplierPayments, purchasesCash),
+        type: "OUTFLOW",
+      },
+      {
+        category: "OPERATING OUTFLOW",
+        title: "Operating Expenses & Overheads",
+        amount: expensesTotal,
+        type: "OUTFLOW",
+      },
     ];
 
     return {
@@ -2040,7 +2268,10 @@ export class ReportsService {
         totalInflow,
         totalOutflow,
         netCashFlow,
-        bankAccountsTotal: bankAccounts.reduce((sum, b) => sum + Number(b.currentBalance || 0), 0),
+        bankAccountsTotal: bankAccounts.reduce(
+          (sum, b) => sum + Number(b.currentBalance || 0),
+          0,
+        ),
       },
       breakdown,
       bankAccounts: bankAccounts.map((b) => ({
@@ -2060,7 +2291,7 @@ export class ReportsService {
     };
   }
 
-    // ==========================================
+  // ==========================================
   // 16. INVOICE REPORT
   // ==========================================
   async getInvoiceReport(filters: ReportFiltersDto) {
@@ -2146,8 +2377,7 @@ export class ReportsService {
       totalPaid += paid;
       totalDue += due;
 
-      const paymentStatus =
-        due <= 0 ? "Paid" : paid > 0 ? "Partial" : "Unpaid";
+      const paymentStatus = due <= 0 ? "Paid" : paid > 0 ? "Partial" : "Unpaid";
 
       return {
         id: sale.id,
@@ -2259,8 +2489,9 @@ export class ReportsService {
     let overallProfit = 0;
 
     const formattedData = products.map((product) => {
-      const purchasePrice =
-        product.prices?.find((p) => p.priceType === "PURCHASE")?.price;
+      const purchasePrice = product.prices?.find(
+        (p) => p.priceType === "PURCHASE",
+      )?.price;
       const unitCost = purchasePrice ? this.toNumber(purchasePrice) : 0;
       const sellingPrice =
         product.prices?.find(
@@ -2375,8 +2606,18 @@ export class ReportsService {
     ]);
 
     const monthNames = [
-      "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+      "Jan",
+      "Feb",
+      "Mar",
+      "Apr",
+      "May",
+      "Jun",
+      "Jul",
+      "Aug",
+      "Sep",
+      "Oct",
+      "Nov",
+      "Dec",
     ];
 
     const monthsData = monthNames.map((mName, idx) => {
@@ -2419,9 +2660,14 @@ export class ReportsService {
       const salesVal = Number(m.sales.toFixed(2));
       const purVal = Number(m.purchases.toFixed(2));
       const expVal = Number(m.expenses.toFixed(2));
-      const grossProfit = Number((salesVal - purVal > 0 ? salesVal - purVal : salesVal * 0.25).toFixed(2));
+      const grossProfit = Number(
+        (salesVal - purVal > 0 ? salesVal - purVal : salesVal * 0.25).toFixed(
+          2,
+        ),
+      );
       const netProfit = Number((grossProfit - expVal).toFixed(2));
-      const margin = salesVal > 0 ? Number(((netProfit / salesVal) * 100).toFixed(1)) : 0;
+      const margin =
+        salesVal > 0 ? Number(((netProfit / salesVal) * 100).toFixed(1)) : 0;
 
       return {
         month: m.month,
@@ -2435,12 +2681,23 @@ export class ReportsService {
       };
     });
 
-    const totalTurnover = Number(months.reduce((sum, m) => sum + m.sales, 0).toFixed(2));
-    const totalPurchases = Number(months.reduce((sum, m) => sum + m.purchases, 0).toFixed(2));
-    const totalExpenses = Number(months.reduce((sum, m) => sum + m.expenses, 0).toFixed(2));
-    const totalNetProfit = Number(months.reduce((sum, m) => sum + m.netProfit, 0).toFixed(2));
+    const totalTurnover = Number(
+      months.reduce((sum, m) => sum + m.sales, 0).toFixed(2),
+    );
+    const totalPurchases = Number(
+      months.reduce((sum, m) => sum + m.purchases, 0).toFixed(2),
+    );
+    const totalExpenses = Number(
+      months.reduce((sum, m) => sum + m.expenses, 0).toFixed(2),
+    );
+    const totalNetProfit = Number(
+      months.reduce((sum, m) => sum + m.netProfit, 0).toFixed(2),
+    );
     const totalOrders = months.reduce((sum, m) => sum + m.orders, 0);
-    const avgNetMargin = totalTurnover > 0 ? Number(((totalNetProfit / totalTurnover) * 100).toFixed(1)) : 0;
+    const avgNetMargin =
+      totalTurnover > 0
+        ? Number(((totalNetProfit / totalTurnover) * 100).toFixed(1))
+        : 0;
 
     return {
       summary: {
@@ -2457,4 +2714,3 @@ export class ReportsService {
     };
   }
 }
-

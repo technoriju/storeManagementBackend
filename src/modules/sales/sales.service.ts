@@ -1,344 +1,352 @@
-import { Injectable, NotFoundException, BadRequestException } from "@nestjs/common";
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+  ConflictException,
+} from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateSaleDto } from "./dto/create-sale.dto";
 import { UpdateSaleDto } from "./dto/update-sale.dto";
 import { recalculateCustomerBalance } from "../customers/customers.service";
+import {
+  applyStockDelta,
+  isStockedStatus,
+  attachProductUnits,
+  lineBaseQuantity,
+  lockAndReload,
+  normalizeStatus,
+  requireWarehouseId,
+  resolveLineUnit,
+  round4,
+  strictStockEnabled,
+} from "../inventory/stock-ledger.helper";
+import {
+  derivePaymentState,
+  validateDocumentTotals,
+} from "../../common/money/document-totals";
+import { applyAdvance, linkAmount } from "../payments/allocation.helper";
+import { normalizePaymentMethod } from "../payments/payment-types";
+import { voidPayments } from "../payments/payment-void.helper";
+
+/** Permission required to change a customer's running balance from a sale (audit SAL-02). */
+export const BALANCE_ADJUST_PERMISSION = "customers:adjust_balance";
+
+/**
+ * `undefined` user = internal call (no HTTP request) and is allowed.
+ * An HTTP user needs the wildcard or the balance-adjust permission.
+ */
+export function canAdjustCustomerBalance(
+  user?: { permissions?: string[] } | null,
+): boolean {
+  if (user === undefined) return true;
+  const perms = user?.permissions || [];
+  return perms.includes("*") || perms.includes(BALANCE_ADJUST_PERMISSION);
+}
 
 @Injectable()
 export class SalesService {
   constructor(private prisma: PrismaService) {}
 
-  async create(createSaleDto: CreateSaleDto) {
-    const { items, paymentAmount, paymentMethod, balanceAdjustment, ...saleData } = createSaleDto;
+  async create(
+    createSaleDto: CreateSaleDto,
+    user?: { permissions?: string[] } | null,
+  ) {
+    const {
+      items,
+      paymentAmount,
+      paymentMethod,
+      balanceAdjustment,
+      clientRequestId,
+      ...saleData
+    } = createSaleDto as any;
 
-    const created = await this.prisma.$transaction(async (tx) => {
-      // 1. Resolve product units and quantities
-      const resolvedItems: any[] = [];
-      for (const item of items) {
-        const prodId = BigInt(item.productId);
-        const product = await tx.product.findUnique({
-          where: { id: prodId },
-          include: { productUnits: true },
-        });
-        if (!product) throw new NotFoundException(`Product ${item.productId} not found`);
-
-        let targetFactor = 1;
-          if ((item as any).unitType === 'base') {
-            targetFactor = Number((item as any).conversionRate || 1);
-          } else if ((item as any).unitType === 'sub') {
-            targetFactor = 1;
-          }
-
-          let puId = item.productUnitId ? BigInt(item.productUnitId) : null;
-          let pu = puId ? await tx.productUnit.findUnique({ where: { id: puId } }) : null;
-
-          if (!pu && (item as any).unitType) {
-            // Find or create product unit that matches targetFactor
-            pu = product.productUnits?.find(u => Number(u.conversionFactor) === targetFactor)
-              || product.productUnits?.find(u => u.unitId === (product.baseUnitId || 1))
-              || (product.productUnits && product.productUnits.length > 0 ? product.productUnits[0] : null);
-            if (!pu) {
-              const targetUnitId = product.baseUnitId || 1;
-              const existingUnit = await tx.productUnit.findFirst({
-                where: { productId: product.id, unitId: targetUnitId },
-              });
-              if (existingUnit) {
-                pu = existingUnit;
-              } else {
-                try {
-                  pu = await tx.productUnit.create({
-                    data: {
-                      productId: product.id,
-                      unitId: targetUnitId,
-                      conversionFactor: targetFactor,
-                    },
-                  });
-                } catch {
-                  pu = await tx.productUnit.findFirst({
-                    where: { productId: product.id, unitId: targetUnitId },
-                  });
-                }
-              }
-            }
-            puId = pu ? pu.id : null;
-          } else if (!pu) {
-            if (product.defaultSalesUnitId) {
-              pu = await tx.productUnit.findUnique({ where: { id: product.defaultSalesUnitId } });
-            } else if (product.productUnits && product.productUnits.length > 0) {
-              pu = product.productUnits[0];
-            } else {
-              const targetUnitId = product.baseUnitId || 1;
-              const existingUnit = await tx.productUnit.findFirst({
-                where: { productId: product.id, unitId: targetUnitId },
-              });
-              if (existingUnit) {
-                pu = existingUnit;
-              } else {
-                try {
-                  pu = await tx.productUnit.create({
-                    data: {
-                      productId: product.id,
-                      unitId: targetUnitId,
-                      conversionFactor: 1,
-                    },
-                  });
-                } catch {
-                  pu = await tx.productUnit.findFirst({
-                    where: { productId: product.id, unitId: targetUnitId },
-                  });
-                }
-              }
-            }
-            puId = pu ? pu.id : null;
-          }
-
-          const conversionFactor = pu ? Number(pu.conversionFactor || 1) : targetFactor;
-          const baseQuantity = Number(item.quantity) * conversionFactor;
-
-        resolvedItems.push({
-          ...item,
-          productId: prodId,
-          productUnitId: puId,
-          unitId: pu?.unitId ?? (product.baseUnitId || 1),
-          baseQuantity,
-          unit: (item as any).unit || (item as any).unitName || null,
-          unitType: (item as any).unitType || 'base',
-          conversionRate: (item as any).conversionRate ? Number((item as any).conversionRate) : null,
-        });
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new BadRequestException("A sale must contain at least one item");
+    }
+    for (const it of items) {
+      if (!(Number(it.quantity) > 0))
+        throw new BadRequestException(
+          "Item quantity must be greater than zero",
+        );
+      if (Number(it.unitPrice) < 0 || Number(it.total) < 0)
+        throw new BadRequestException("Item price/total cannot be negative");
+    }
+    for (const k of [
+      "grandTotal",
+      "subTotal",
+      "paid",
+      "due",
+      "paymentAmount",
+    ]) {
+      const v = k === "paymentAmount" ? paymentAmount : (saleData as any)[k];
+      if (v !== undefined && v !== null && Number(v) < 0) {
+        throw new BadRequestException(`${k} cannot be negative`);
       }
+    }
+    // Totals are recomputed on the server; mismatches are rejected (audit SAL-01)
+    const shipping = validateDocumentTotals({ ...saleData, items }, "Sale");
+    const status = normalizeStatus(saleData.status, "sale");
 
-      // 2. Resolve & validate optional foreign key IDs to prevent FK constraint violations
-      let resolvedWarehouseId: number | null = null;
-      if (saleData.warehouseId) {
-        const wh = await tx.warehouse.findUnique({ where: { id: saleData.warehouseId } });
-        if (wh) {
-          resolvedWarehouseId = wh.id;
-        } else {
-          const defaultWh = await tx.warehouse.findFirst();
-          resolvedWarehouseId = defaultWh ? defaultWh.id : null;
-        }
-      } else {
-        const defaultWh = await tx.warehouse.findFirst();
-        resolvedWarehouseId = defaultWh ? defaultWh.id : null;
-      }
-
-      let resolvedBranchId: number | null = null;
-      if (saleData.branchId) {
-        const br = await tx.branch.findUnique({ where: { id: saleData.branchId } });
-        resolvedBranchId = br ? br.id : null;
-      }
-
-      let resolvedCustomerId: number | null = null;
-      if (saleData.customerId) {
-        const cust = await tx.customer.findUnique({ where: { id: saleData.customerId } });
-        resolvedCustomerId = cust ? cust.id : null;
-      }
-
-      const grandTotalNum = Number(saleData.grandTotal || 0);
-      const paidVal = saleData.paid !== undefined ? Number(saleData.paid) : Number(paymentAmount || 0);
-      const dueVal = saleData.due !== undefined ? Number(saleData.due) : Math.max(0, grandTotalNum - paidVal);
-      let payStatus = saleData.paymentStatus;
-      if (!payStatus) {
-        if (paidVal >= grandTotalNum && grandTotalNum > 0) payStatus = "Paid";
-        else if (paidVal > 0) payStatus = "Partial";
-        else payStatus = "Unpaid";
-      }
-
-      // 3. Create Sale
-      const sale = await tx.sale.create({
-        data: {
-          invoiceNumber: saleData.invoiceNumber,
-          saleDate: new Date(saleData.saleDate),
-          status: saleData.status || "COMPLETED",
-          subTotal: Number(saleData.subTotal || 0),
-          taxTotal: Number(saleData.taxTotal || 0),
-          discountTotal: Number(saleData.discountTotal || 0),
-          grandTotal: grandTotalNum,
-          paid: paidVal,
-          due: dueVal,
-          previousDue: saleData.previousDue !== undefined ? Number(saleData.previousDue) : 0,
-          advancePayment: saleData.advancePayment !== undefined ? Number(saleData.advancePayment) : 0,
-          showPreviousBalance: Boolean(saleData.showPreviousBalance),
-          paymentStatus: payStatus,
-          notes: saleData.notes || null,
-          branchId: resolvedBranchId,
-          warehouseId: resolvedWarehouseId,
-          customerId: resolvedCustomerId,
-          items: {
-            create: resolvedItems.map((item) => ({
-              productId: item.productId,
-              productUnitId: item.productUnitId,
-              quantity: item.quantity,
-              unitPrice: item.unitPrice,
-              discount: item.discount || 0,
-              taxAmount: item.taxAmount || 0,
-              total: item.total,
-              unit: item.unit || item.unitName || null,
-              unitType: item.unitType || 'base',
-              conversionRate: item.conversionRate ? Number(item.conversionRate) : null,
-            })),
-          },
-        },
-        include: { items: true },
+    // Idempotency: a retried request with the same clientRequestId returns the sale already created
+    if (clientRequestId) {
+      const already = await this.prisma.sale.findFirst({
+        where: { clientRequestId, deletedAt: null },
       });
+      if (already) {
+        try {
+          return await this.findOne(already.id);
+        } catch (_) {
+          return this.formatSale(already);
+        }
+      }
+    }
 
-      // 4. Handle Stock Updates (Subtract for sale in base quantity if warehouse resolved)
-      if (resolvedWarehouseId) {
-        for (const item of resolvedItems) {
-          const existingStock = await tx.stockBalance.findUnique({
-            where: {
-              productId_warehouseId: {
-                productId: item.productId,
-                warehouseId: resolvedWarehouseId,
-              },
-            },
+    let created: any;
+    try {
+      created = await this.prisma.$transaction(async (tx) => {
+        // 1. Resolve units: stock is held in the base unit (audit SAL-04)
+        const resolvedItems: any[] = [];
+        for (const item of items) {
+          const prodId = BigInt(item.productId);
+          const product: any = await tx.product.findUnique({
+            where: { id: prodId },
+            include: { productUnits: true },
           });
-
-          if (!existingStock || Number(existingStock.quantity) < item.baseQuantity) {
-            if (!existingStock) {
-              await tx.stockBalance.create({
-                data: {
-                  productId: item.productId,
-                  warehouseId: resolvedWarehouseId,
-                  quantity: -item.baseQuantity,
-                },
-              });
-            } else {
-              await tx.stockBalance.update({
-                where: { id: existingStock.id },
-                data: { quantity: Number(existingStock.quantity) - item.baseQuantity },
-              });
-            }
-          } else {
-            await tx.stockBalance.update({
-              where: { id: existingStock.id },
-              data: { quantity: Number(existingStock.quantity) - item.baseQuantity },
-            });
-          }
-
-          // Create StockTransaction
-          await tx.stockTransaction.create({
-            data: {
-              productId: item.productId,
-              warehouseId: resolvedWarehouseId,
-              transactionType: "SALE",
-              referenceId: `SALE-${sale.id}`,
-              unitId: item.unitId,
-              unitQuantity: -item.quantity,
-              baseQuantity: -item.baseQuantity,
-            },
+          if (!product || product.deletedAt)
+            throw new NotFoundException(`Product ${item.productId} not found`);
+          const unit = resolveLineUnit(product, item);
+          const avgCost =
+            product.averageCost !== null && product.averageCost !== undefined
+              ? Number(product.averageCost)
+              : null;
+          resolvedItems.push({
+            ...item,
+            productId: prodId,
+            productUnitId: unit.productUnitId,
+            unitId: unit.unitId,
+            unitType: unit.unitType,
+            conversionRate: unit.conversionRate,
+            baseQuantity: unit.baseQuantity,
+            costAmount:
+              avgCost !== null
+                ? Number((unit.baseQuantity * avgCost).toFixed(2))
+                : null,
+            unit: (item as any).unit || (item as any).unitName || null,
           });
         }
 
-        for (const item of resolvedItems) {
-          try {
-            await tx.product.update({
-              where: { id: item.productId },
-              data: { version: { increment: 1 }, updatedAt: new Date() },
-            });
-          } catch (_) {}
+        // 2. Foreign keys: an id that was sent must exist (audit SAL-05)
+        const resolvedWarehouseId = await requireWarehouseId(
+          tx,
+          saleData.warehouseId,
+        );
+
+        let resolvedBranchId: number | null = null;
+        if (saleData.branchId) {
+          const br = await tx.branch.findUnique({
+            where: { id: saleData.branchId },
+          });
+          if (!br)
+            throw new BadRequestException(
+              `Branch ${saleData.branchId} not found`,
+            );
+          resolvedBranchId = br.id;
         }
-      }
 
-      // 5. Handle Advance Allocation & Payment
-      const advPaymentVal = saleData.advancePayment !== undefined ? Number(saleData.advancePayment) : 0;
-      const isAdvanceApplied = Boolean(saleData.showPreviousBalance && advPaymentVal > 0);
-      const advUsed = isAdvanceApplied ? Math.min(advPaymentVal, grandTotalNum) : 0;
-
-      // Allocate existing unallocated customer payments towards this sale for advUsed
-      let remainingAdvToAllocate = advUsed;
-      if (resolvedCustomerId && remainingAdvToAllocate > 0) {
-        const unallocatedPayments = await tx.payment.findMany({
-          where: {
-            customerId: resolvedCustomerId,
-            deletedAt: null,
-            type: { in: ["receive", "received"] },
-            salePayments: { none: {} },
-          },
-          orderBy: { id: "asc" },
-        });
-
-        for (const p of unallocatedPayments) {
-          if (remainingAdvToAllocate <= 0) break;
-          const pAmt = Number(p.amount);
-          if (pAmt <= remainingAdvToAllocate) {
-            await tx.salePayment.create({
-              data: {
-                saleId: sale.id,
-                paymentId: p.id,
-              },
-            });
-            remainingAdvToAllocate = Number((remainingAdvToAllocate - pAmt).toFixed(2));
-          } else {
-            const consumed = remainingAdvToAllocate;
-            const remainder = Number((pAmt - consumed).toFixed(2));
-
-            await tx.payment.update({
-              where: { id: p.id },
-              data: { amount: consumed },
-            });
-            await tx.salePayment.create({
-              data: {
-                saleId: sale.id,
-                paymentId: p.id,
-              },
-            });
-
-            await tx.payment.create({
-              data: {
-                paymentDate: p.paymentDate,
-                amount: remainder,
-                paymentMethod: p.paymentMethod,
-                referenceNumber: p.referenceNumber,
-                type: p.type,
-                notes: p.notes,
-                customerId: resolvedCustomerId,
-              },
-            });
-
-            remainingAdvToAllocate = 0;
-          }
+        let resolvedCustomerId: number | null = null;
+        if (saleData.customerId) {
+          const cust = await tx.customer.findUnique({
+            where: { id: saleData.customerId },
+          });
+          if (!cust || (cust as any).deletedAt)
+            throw new BadRequestException(
+              `Customer ${saleData.customerId} not found`,
+            );
+          resolvedCustomerId = cust.id;
         }
-      }
 
-      // Fresh cash payment received (excluding applied advance)
-      const targetPay = paymentAmount !== undefined && Number(paymentAmount) > 0 ? Number(paymentAmount) : Number(paidVal || 0);
-      const validPayAmount = Math.max(0, targetPay - advUsed);
-      if (validPayAmount > 0) {
-        const payment = await tx.payment.create({
-          data: {
-            paymentDate: new Date(),
-            amount: validPayAmount,
-            paymentMethod: paymentMethod || "CASH",
-            referenceNumber: sale.invoiceNumber,
-            type: "receive",
-            customerId: resolvedCustomerId,
-          },
-        });
-
-        await tx.salePayment.create({
-          data: {
-            saleId: sale.id,
-            paymentId: payment.id,
-          },
-        });
-      }
-
-      // Record explicit customer balance adjustment if manual previous due was applied
-      let adjDelta = balanceAdjustment !== undefined ? Number(balanceAdjustment) : 0;
-      if (resolvedCustomerId && Boolean(saleData.showPreviousBalance)) {
-        if (balanceAdjustment === undefined) {
+        // Customer balance adjustment (audit SAL-02). Only an explicit `balanceAdjustment` changes
+        // the customer's balance, and only for a user with the permission. Without one, the stored
+        // previous due is set to the real balance so the ledger never "resets" to a stale figure.
+        let adjDelta = 0;
+        if (resolvedCustomerId && Boolean(saleData.showPreviousBalance)) {
           const currentCust: any = await (tx as any).customer.findUnique({
             where: { id: resolvedCustomerId },
             select: { outstandingBalance: true },
           });
           const priorBal = Number(currentCust?.outstandingBalance || 0);
-          const enteredPrev = Number(saleData.previousDue || 0) - Number(saleData.advancePayment || 0);
-          adjDelta = Number((enteredPrev - priorBal).toFixed(2));
+          adjDelta =
+            balanceAdjustment !== undefined && balanceAdjustment !== null
+              ? Number(balanceAdjustment)
+              : 0;
+
+          if (Math.abs(adjDelta) > 0.001) {
+            if (!canAdjustCustomerBalance(user)) {
+              throw new ForbiddenException(
+                `Changing a customer's previous balance requires the '${BALANCE_ADJUST_PERMISSION}' permission`,
+              );
+            }
+          } else {
+            const enteredPrev =
+              Number(saleData.previousDue || 0) -
+              Number(saleData.advancePayment || 0);
+            if (Math.abs(enteredPrev - priorBal) > 0.001) {
+              saleData.previousDue = Number(
+                (priorBal + Number(saleData.advancePayment || 0)).toFixed(2),
+              );
+            }
+          }
         }
 
-        if (Math.abs(adjDelta) > 0.001) {
+        const grandTotalNum = Number(saleData.grandTotal || 0);
+        const paidVal =
+          saleData.paid !== undefined
+            ? Number(saleData.paid)
+            : Number(paymentAmount || 0);
+        // due / paymentStatus are derived, never taken from the client (audit SAL-03)
+        const { due: dueVal, paymentStatus: payStatus } = derivePaymentState(
+          grandTotalNum,
+          paidVal,
+        );
+
+        // 3. Create Sale
+        const sale = await tx.sale.create({
+          data: {
+            invoiceNumber: saleData.invoiceNumber,
+            clientRequestId: clientRequestId || null,
+            saleDate: new Date(saleData.saleDate),
+            status,
+            subTotal: Number(saleData.subTotal || 0),
+            taxTotal: Number(saleData.taxTotal || 0),
+            discountTotal: Number(saleData.discountTotal || 0),
+            shipping,
+            grandTotal: grandTotalNum,
+            paid: paidVal,
+            due: dueVal,
+            previousDue:
+              saleData.previousDue !== undefined
+                ? Number(saleData.previousDue)
+                : 0,
+            advancePayment:
+              saleData.advancePayment !== undefined
+                ? Number(saleData.advancePayment)
+                : 0,
+            showPreviousBalance: Boolean(saleData.showPreviousBalance),
+            paymentStatus: payStatus,
+            notes: saleData.notes || null,
+            branchId: resolvedBranchId,
+            warehouseId: resolvedWarehouseId,
+            customerId: resolvedCustomerId,
+            items: {
+              create: resolvedItems.map((item) => ({
+                productId: item.productId,
+                productUnitId: item.productUnitId,
+                quantity: item.quantity,
+                unitPrice: item.unitPrice,
+                discount: item.discount || 0,
+                taxAmount: item.taxAmount || 0,
+                total: item.total,
+                unit: item.unit,
+                unitType: item.unitType,
+                conversionRate: item.conversionRate,
+                baseQuantity: item.baseQuantity,
+                costAmount: item.costAmount,
+              })),
+            },
+          },
+          include: { items: true },
+        });
+
+        // 4. Stock moves only for posted statuses (Completed)
+        if (resolvedWarehouseId && isStockedStatus(sale.status)) {
+          for (const item of resolvedItems) {
+            await applyStockDelta(tx, {
+              productId: item.productId,
+              warehouseId: resolvedWarehouseId,
+              delta: -item.baseQuantity,
+              strict: strictStockEnabled(),
+            });
+            await tx.stockTransaction.create({
+              data: {
+                productId: item.productId,
+                warehouseId: resolvedWarehouseId,
+                transactionType: "SALE",
+                referenceId: `SALE-${sale.id}`,
+                unitId: item.unitId,
+                unitQuantity: -item.quantity,
+                baseQuantity: -item.baseQuantity,
+              },
+            });
+          }
+          for (const item of resolvedItems) {
+            await tx.product.update({
+              where: { id: item.productId },
+              data: { version: { increment: 1 }, updatedAt: new Date() },
+            });
+          }
+        }
+
+        // 5. Advance: link the customer's unallocated payments with an allocated amount; payments
+        //    themselves are never split or edited (audit PAY-01)
+        const advPaymentVal =
+          saleData.advancePayment !== undefined
+            ? Number(saleData.advancePayment)
+            : 0;
+        const isAdvanceApplied = Boolean(
+          saleData.showPreviousBalance && advPaymentVal > 0,
+        );
+        let advUsed = isAdvanceApplied
+          ? Math.min(advPaymentVal, grandTotalNum)
+          : 0;
+        if (resolvedCustomerId && advUsed > 0) {
+          advUsed = await applyAdvance(
+            tx,
+            "sale",
+            resolvedCustomerId,
+            sale.id,
+            advUsed,
+          );
+        } else {
+          advUsed = 0;
+        }
+
+        // Fresh payment received with the sale (excluding the applied advance)
+        const targetPay =
+          paymentAmount !== undefined && Number(paymentAmount) > 0
+            ? Number(paymentAmount)
+            : Number(paidVal || 0);
+        const validPayAmount = Math.max(
+          0,
+          Number((targetPay - advUsed).toFixed(2)),
+        );
+        if (validPayAmount > 0) {
+          const payment = await tx.payment.create({
+            data: {
+              paymentDate: new Date(),
+              amount: validPayAmount,
+              paymentMethod: normalizePaymentMethod(paymentMethod),
+              referenceNumber: sale.invoiceNumber,
+              type: "receive",
+              customerId: resolvedCustomerId,
+            },
+          });
+          await tx.salePayment.create({
+            data: {
+              saleId: sale.id,
+              paymentId: payment.id,
+              allocatedAmount: validPayAmount,
+            },
+          });
+        }
+
+        // 6. Record the (already authorised) customer balance adjustment
+        if (
+          resolvedCustomerId &&
+          Boolean(saleData.showPreviousBalance) &&
+          Math.abs(adjDelta) > 0.001
+        ) {
           await tx.payment.create({
             data: {
               paymentDate: new Date(),
@@ -346,20 +354,36 @@ export class SalesService {
               paymentMethod: "adjustment",
               referenceNumber: sale.invoiceNumber,
               type: adjDelta > 0 ? "pay" : "receive",
-              notes: `Mutual balance adjustment (${adjDelta > 0 ? "+" : "-"}₹${Math.abs(adjDelta).toFixed(2)}) on ${sale.invoiceNumber}`,
+              notes: `Mutual balance adjustment (${adjDelta > 0 ? "+" : "-"}Rs ${Math.abs(adjDelta).toFixed(2)}) on ${sale.invoiceNumber}`,
               customerId: resolvedCustomerId,
             },
           });
         }
-      }
 
-      // Update customer outstandingBalance directly in DB transaction using ledger recalculation
-      if (resolvedCustomerId) {
-        await recalculateCustomerBalance(tx, resolvedCustomerId);
-      }
+        if (resolvedCustomerId) {
+          await recalculateCustomerBalance(tx, resolvedCustomerId);
+        }
 
-      return sale;
-    });
+        return sale;
+      });
+    } catch (err: any) {
+      if (err?.code === "P2002") {
+        // Two identical requests raced: return the sale that won
+        if (clientRequestId) {
+          const winner = await this.prisma.sale.findFirst({
+            where: { clientRequestId, deletedAt: null },
+          });
+          if (winner) return this.findOne(winner.id);
+        }
+        const target = String(err?.meta?.target ?? "");
+        if (target.includes("invoiceNumber")) {
+          throw new ConflictException(
+            `Invoice number ${saleData.invoiceNumber} already exists`,
+          );
+        }
+      }
+      throw err;
+    }
 
     try {
       return await this.findOne(created.id);
@@ -406,28 +430,57 @@ export class SalesService {
       const categoryName = prod.category?.name ?? null;
       const subCategoryName = prod.subCategory?.name ?? null;
 
-      const cRate = Number(item.conversionRate ?? prod.conversionRate ?? item.productUnit?.conversionFactor ?? 1);
+      const cRate = Number(
+        item.conversionRate ??
+          prod.conversionRate ??
+          item.productUnit?.conversionFactor ??
+          1,
+      );
       const baseRef = Number(prod.wholesalePrice || prod.retailPrice || 0);
       const subRef = cRate > 0 ? baseRef / cRate : baseRef;
       const uPrice = Number(item.unitPrice || 0);
-      const isPriceCloserToSub = Boolean(cRate > 1 && subUnitName && baseRef > 0 && Math.abs(uPrice - subRef) < Math.abs(uPrice - baseRef));
+      const isPriceCloserToSub = Boolean(
+        cRate > 1 &&
+        subUnitName &&
+        baseRef > 0 &&
+        Math.abs(uPrice - subRef) < Math.abs(uPrice - baseRef),
+      );
 
       let effectiveUnit = item.unit || item.unitName || null;
-      let effectiveUnitType: 'base' | 'sub' | null = null;
+      let effectiveUnitType: "base" | "sub" | null = null;
 
       if (effectiveUnit) {
-        if (subUnitName && effectiveUnit.trim().toLowerCase() === subUnitName.trim().toLowerCase()) {
-          effectiveUnitType = 'sub';
-        } else if (unitName && effectiveUnit.trim().toLowerCase() === unitName.trim().toLowerCase()) {
-          effectiveUnitType = isPriceCloserToSub ? 'sub' : 'base';
+        if (
+          subUnitName &&
+          effectiveUnit.trim().toLowerCase() ===
+            subUnitName.trim().toLowerCase()
+        ) {
+          effectiveUnitType = "sub";
+        } else if (
+          unitName &&
+          effectiveUnit.trim().toLowerCase() === unitName.trim().toLowerCase()
+        ) {
+          effectiveUnitType = isPriceCloserToSub ? "sub" : "base";
           if (isPriceCloserToSub && subUnitName) effectiveUnit = subUnitName;
         } else {
-          effectiveUnitType = isPriceCloserToSub ? 'sub' : ((item.unitType === 'base' || item.unitType === 'sub') ? item.unitType : 'base');
-          if (effectiveUnitType === 'sub' && subUnitName && !effectiveUnit) effectiveUnit = subUnitName;
+          effectiveUnitType = isPriceCloserToSub
+            ? "sub"
+            : item.unitType === "base" || item.unitType === "sub"
+              ? item.unitType
+              : "base";
+          if (effectiveUnitType === "sub" && subUnitName && !effectiveUnit)
+            effectiveUnit = subUnitName;
         }
       } else {
-        effectiveUnitType = isPriceCloserToSub ? 'sub' : ((item.unitType === 'base' || item.unitType === 'sub') ? item.unitType : 'base');
-        effectiveUnit = effectiveUnitType === 'sub' ? (subUnitName || 'Pcs') : (unitName || 'Unit');
+        effectiveUnitType = isPriceCloserToSub
+          ? "sub"
+          : item.unitType === "base" || item.unitType === "sub"
+            ? item.unitType
+            : "base";
+        effectiveUnit =
+          effectiveUnitType === "sub"
+            ? subUnitName || "Pcs"
+            : unitName || "Unit";
       }
 
       return {
@@ -455,8 +508,14 @@ export class SalesService {
       ...sale,
       customerName: sale.customer?.name ?? sale.customerName ?? undefined,
       customerPhone: sale.customer?.phone ?? sale.customerPhone ?? undefined,
-      customerAddress: sale.customer?.address ?? sale.customerAddress ?? undefined,
-      customerGstin: sale.customer?.taxNumber ?? sale.customer?.taxId ?? sale.customer?.gstin ?? sale.customerGstin ?? undefined,
+      customerAddress:
+        sale.customer?.address ?? sale.customerAddress ?? undefined,
+      customerGstin:
+        sale.customer?.taxNumber ??
+        sale.customer?.taxId ??
+        sale.customer?.gstin ??
+        sale.customerGstin ??
+        undefined,
       items: formattedItems,
     };
   }
@@ -485,7 +544,8 @@ export class SalesService {
       ];
     }
 
-    const hasPagination = query?.page !== undefined || query?.limit !== undefined;
+    const hasPagination =
+      query?.page !== undefined || query?.limit !== undefined;
     const page = Math.max(1, Number(query?.page || 1));
     const limit = Math.max(1, Number(query?.limit || 10));
     const skip = (page - 1) * limit;
@@ -542,7 +602,20 @@ export class SalesService {
     return this.formatSale(item);
   }
 
-  async update(id: any, updateSaleDto: UpdateSaleDto) {
+  async update(
+    id: any,
+    updateSaleDto: UpdateSaleDto,
+    user?: { permissions?: string[] } | null,
+  ) {
+    if (!canAdjustCustomerBalance(user)) {
+      // previousDue / advancePayment / showPreviousBalance feed the customer ledger; without the
+      // permission they keep their stored values (audit SAL-02).
+      updateSaleDto = { ...updateSaleDto } as UpdateSaleDto;
+      delete (updateSaleDto as any).previousDue;
+      delete (updateSaleDto as any).advancePayment;
+      delete (updateSaleDto as any).showPreviousBalance;
+    }
+
     let saleId: bigint | null = null;
     try {
       if (typeof id === "bigint") {
@@ -553,8 +626,10 @@ export class SalesService {
     } catch (_) {}
 
     const idStr = String(id).trim();
-    const invNum = updateSaleDto.invoiceNumber ? String(updateSaleDto.invoiceNumber).trim() : null;
-    const existing = await this.prisma.sale.findFirst({
+    const invNum = updateSaleDto.invoiceNumber
+      ? String(updateSaleDto.invoiceNumber).trim()
+      : null;
+    const existing: any = await this.prisma.sale.findFirst({
       where: {
         deletedAt: null,
         OR: [
@@ -565,6 +640,7 @@ export class SalesService {
       },
       include: {
         items: {
+          where: { deletedAt: null },
           include: {
             productUnit: true,
           },
@@ -576,234 +652,194 @@ export class SalesService {
     }
     const targetSaleId = existing.id;
 
-    const { items, paymentAmount, paymentMethod, ...saleData } = updateSaleDto;
+    const { items, paymentAmount, paymentMethod, ...saleData } =
+      updateSaleDto as any;
+    const hasItems = Array.isArray(items);
+
+    // Same validation as create (audit SAL-07)
+    for (const k of [
+      "grandTotal",
+      "subTotal",
+      "paid",
+      "due",
+      "paymentAmount",
+      "taxTotal",
+      "discountTotal",
+      "shipping",
+    ]) {
+      const v = k === "paymentAmount" ? paymentAmount : saleData[k];
+      if (v !== undefined && v !== null && Number(v) < 0)
+        throw new BadRequestException(`${k} cannot be negative`);
+    }
+    if (saleData.status !== undefined)
+      saleData.status = normalizeStatus(saleData.status, "sale");
+    if (hasItems && items.length === 0)
+      throw new BadRequestException("A sale must contain at least one item");
+
+    const totalsTouched = [
+      "subTotal",
+      "taxTotal",
+      "discountTotal",
+      "grandTotal",
+      "shipping",
+    ].some((k) => saleData[k] !== undefined);
+    let shipping: number | undefined;
+    if (hasItems || totalsTouched) {
+      const header = {
+        subTotal: saleData.subTotal ?? existing.subTotal,
+        taxTotal: saleData.taxTotal ?? existing.taxTotal,
+        discountTotal: saleData.discountTotal ?? existing.discountTotal,
+        grandTotal: saleData.grandTotal ?? existing.grandTotal,
+        shipping:
+          saleData.shipping ??
+          (saleData.grandTotal === undefined ? existing.shipping : undefined),
+      };
+      const checkItems = hasItems
+        ? items
+        : existing.items.map((i: any) => ({ ...i }));
+      shipping = validateDocumentTotals(
+        { ...header, items: checkItems },
+        "Sale",
+      );
+    }
+
+    // Items or warehouse cannot change once goods were returned against this sale (audit SAL-07)
+    const activeReturns = await this.prisma.saleReturn.count({
+      where: { saleId: targetSaleId, deletedAt: null },
+    });
+    const warehouseChanging =
+      saleData.warehouseId !== undefined &&
+      saleData.warehouseId !== null &&
+      Number(saleData.warehouseId) !== existing.warehouseId;
+    if (activeReturns > 0 && (hasItems || warehouseChanging)) {
+      throw new ConflictException(
+        "This sale has returns. Its items and warehouse can no longer be edited; record a return instead.",
+      );
+    }
 
     return this.prisma.$transaction(async (tx) => {
-      let resolvedWarehouseId: number | null = null;
-      if (saleData.warehouseId) {
-        const wh = await tx.warehouse.findUnique({ where: { id: Number(saleData.warehouseId) } });
-        resolvedWarehouseId = wh ? wh.id : null;
-      }
-      if (!resolvedWarehouseId && existing.warehouseId) {
-        resolvedWarehouseId = existing.warehouseId;
-      }
-      if (!resolvedWarehouseId) {
-        const defaultWh = await tx.warehouse.findFirst();
-        resolvedWarehouseId = defaultWh ? defaultWh.id : null;
-      }
-      const oldWarehouseId = existing.warehouseId || resolvedWarehouseId;
+      // Two updates of the same sale at once (the app's direct request and its sync retry) both
+      // read the old status before either committed, so both took stock. Lock the row and read
+      // the stored sale again: the second update then sees the first one's result.
+      const existing: any = await lockAndReload(tx, "Sale", targetSaleId, () =>
+        tx.sale.findFirst({
+          where: { id: targetSaleId, deletedAt: null },
+          include: {
+            items: {
+              where: { deletedAt: null },
+              include: {
+                productUnit: true,
+              },
+            },
+          },
+        }),
+      );
+      if (!existing) throw new NotFoundException("Sale not found");
 
-      if (items && Array.isArray(items)) {
+      const resolvedWarehouseId: number | null =
+        saleData.warehouseId !== undefined && saleData.warehouseId !== null
+          ? await requireWarehouseId(tx, saleData.warehouseId)
+          : (existing.warehouseId ?? (await requireWarehouseId(tx, null)));
+      const oldWarehouseId: number | null =
+        existing.warehouseId || resolvedWarehouseId;
+      const isOldStocked = isStockedStatus(existing.status);
+      const isNewStocked = isStockedStatus(saleData.status || existing.status);
+
+      const moveLine = async (
+        productId: bigint,
+        warehouseId: number,
+        delta: number,
+        type: string,
+        unitId: number | null,
+        unitQty: number,
+        strict = false,
+      ) => {
+        await applyStockDelta(tx, { productId, warehouseId, delta, strict });
+        await tx.stockTransaction.create({
+          data: {
+            productId,
+            warehouseId,
+            transactionType: type,
+            referenceId: `SALE-${existing.id}`,
+            unitId,
+            unitQuantity: unitQty,
+            baseQuantity: delta,
+          },
+        });
+      };
+
+      if (hasItems) {
         const resolvedItems: any[] = [];
         for (const item of items) {
           const prodId = BigInt(item.productId);
-          const product = await tx.product.findUnique({
+          const product: any = await tx.product.findUnique({
             where: { id: prodId },
             include: { productUnits: true },
           });
-          if (!product) throw new NotFoundException(`Product ${item.productId} not found`);
-
-          let targetFactor = 1;
-          if ((item as any).unitType === 'base') {
-            targetFactor = Number((item as any).conversionRate || 1);
-          } else if ((item as any).unitType === 'sub') {
-            targetFactor = 1;
-          }
-
-          let puId = item.productUnitId ? BigInt(item.productUnitId) : null;
-          let pu = puId ? await tx.productUnit.findUnique({ where: { id: puId } }) : null;
-
-          if (!pu && (item as any).unitType) {
-            // Find or create product unit that matches targetFactor
-            pu = product.productUnits?.find(u => Number(u.conversionFactor) === targetFactor)
-              || product.productUnits?.find(u => u.unitId === (product.baseUnitId || 1))
-              || (product.productUnits && product.productUnits.length > 0 ? product.productUnits[0] : null);
-            if (!pu) {
-              const targetUnitId = product.baseUnitId || 1;
-              const existingUnit = await tx.productUnit.findFirst({
-                where: { productId: product.id, unitId: targetUnitId },
-              });
-              if (existingUnit) {
-                pu = existingUnit;
-              } else {
-                try {
-                  pu = await tx.productUnit.create({
-                    data: {
-                      productId: product.id,
-                      unitId: targetUnitId,
-                      conversionFactor: targetFactor,
-                    },
-                  });
-                } catch {
-                  pu = await tx.productUnit.findFirst({
-                    where: { productId: product.id, unitId: targetUnitId },
-                  });
-                }
-              }
-            }
-            puId = pu ? pu.id : null;
-          } else if (!pu) {
-            if (product.defaultSalesUnitId) {
-              pu = await tx.productUnit.findUnique({ where: { id: product.defaultSalesUnitId } });
-            } else if (product.productUnits && product.productUnits.length > 0) {
-              pu = product.productUnits[0];
-            } else {
-              const targetUnitId = product.baseUnitId || 1;
-              const existingUnit = await tx.productUnit.findFirst({
-                where: { productId: product.id, unitId: targetUnitId },
-              });
-              if (existingUnit) {
-                pu = existingUnit;
-              } else {
-                try {
-                  pu = await tx.productUnit.create({
-                    data: {
-                      productId: product.id,
-                      unitId: targetUnitId,
-                      conversionFactor: 1,
-                    },
-                  });
-                } catch {
-                  pu = await tx.productUnit.findFirst({
-                    where: { productId: product.id, unitId: targetUnitId },
-                  });
-                }
-              }
-            }
-            puId = pu ? pu.id : null;
-          }
-
-          const conversionFactor = pu ? Number(pu.conversionFactor || 1) : targetFactor;
-          const baseQuantity = Number(item.quantity) * conversionFactor;
-
+          if (!product || product.deletedAt)
+            throw new NotFoundException(`Product ${item.productId} not found`);
+          const unit = resolveLineUnit(product, item);
+          const avgCost =
+            product.averageCost !== null && product.averageCost !== undefined
+              ? Number(product.averageCost)
+              : null;
           resolvedItems.push({
             ...item,
             productId: prodId,
-            productUnitId: puId,
-            unitId: pu?.unitId ?? (product.baseUnitId || 1),
-            baseQuantity,
+            productUnitId: unit.productUnitId,
+            unitId: unit.unitId,
+            unitType: unit.unitType,
+            conversionRate: unit.conversionRate,
+            baseQuantity: unit.baseQuantity,
+            costAmount:
+              avgCost !== null
+                ? Number((unit.baseQuantity * avgCost).toFixed(2))
+                : null,
             unit: (item as any).unit || (item as any).unitName || null,
-            unitType: (item as any).unitType || 'base',
-            conversionRate: (item as any).conversionRate ? Number((item as any).conversionRate) : null,
           });
         }
 
-        // Status checks for stock adjustment
-        const oldStatus = String(existing.status || 'COMPLETED').toUpperCase();
-        const isOldStocked = oldStatus === 'COMPLETED' || oldStatus === 'RECEIVED';
-
-        const newStatus = String(saleData.status || existing.status || 'COMPLETED').toUpperCase();
-        const isNewStocked = newStatus === 'COMPLETED' || newStatus === 'RECEIVED';
-
-        // 1. Reverse stock of old items (add back what previous sale deducted)
-        if (isOldStocked && oldWarehouseId && existing.items) {
+        // 1. Put back exactly what the old lines took out
+        if (isOldStocked && oldWarehouseId) {
           for (const oldItem of existing.items) {
-            let oldConv = 1;
-            if (oldItem.productUnit?.conversionFactor) {
-              oldConv = Number(oldItem.productUnit.conversionFactor);
-            } else if (oldItem.productUnitId) {
-              const pu = await tx.productUnit.findUnique({ where: { id: oldItem.productUnitId } });
-              if (pu?.conversionFactor) oldConv = Number(pu.conversionFactor);
-            }
-            const oldBaseQty = Number(oldItem.quantity) * oldConv;
-
-            const existingStock = await tx.stockBalance.findUnique({
-              where: {
-                productId_warehouseId: {
-                  productId: oldItem.productId,
-                  warehouseId: oldWarehouseId,
-                },
-              },
-            });
-
-            if (existingStock) {
-              await tx.stockBalance.update({
-                where: { id: existingStock.id },
-                data: { quantity: Number(existingStock.quantity) + oldBaseQty },
-              });
-            } else {
-              await tx.stockBalance.create({
-                data: {
-                  productId: oldItem.productId,
-                  warehouseId: oldWarehouseId,
-                  quantity: oldBaseQty,
-                },
-              });
-            }
-
-            await tx.stockTransaction.create({
-              data: {
-                productId: oldItem.productId,
-                warehouseId: oldWarehouseId,
-                transactionType: "SALE_UPDATE_REVERSAL",
-                referenceId: `SALE-${existing.id}`,
-                unitId: oldItem.productUnit?.unitId ?? null,
-                unitQuantity: Number(oldItem.quantity),
-                baseQuantity: oldBaseQty,
-              },
-            });
+            const oldBaseQty = lineBaseQuantity(oldItem);
+            await moveLine(
+              oldItem.productId,
+              oldWarehouseId,
+              round4(oldBaseQty),
+              "SALE_UPDATE_REVERSAL",
+              oldItem.productUnit?.unitId ?? null,
+              Number(oldItem.quantity),
+            );
           }
         }
 
-        // 2. Deduct stock for new items
+        // 2. Take out the new lines
         if (isNewStocked && resolvedWarehouseId) {
           for (const newItem of resolvedItems) {
-            const existingStock = await tx.stockBalance.findUnique({
-              where: {
-                productId_warehouseId: {
-                  productId: newItem.productId,
-                  warehouseId: resolvedWarehouseId,
-                },
-              },
-            });
-
-            if (existingStock) {
-              await tx.stockBalance.update({
-                where: { id: existingStock.id },
-                data: { quantity: Number(existingStock.quantity) - newItem.baseQuantity },
-              });
-            } else {
-              await tx.stockBalance.create({
-                data: {
-                  productId: newItem.productId,
-                  warehouseId: resolvedWarehouseId,
-                  quantity: -newItem.baseQuantity,
-                },
-              });
-            }
-
-            await tx.stockTransaction.create({
-              data: {
-                productId: newItem.productId,
-                warehouseId: resolvedWarehouseId,
-                transactionType: "SALE_UPDATE",
-                referenceId: `SALE-${existing.id}`,
-                unitId: newItem.unitId,
-                unitQuantity: -Number(newItem.quantity),
-                baseQuantity: -newItem.baseQuantity,
-              },
-            });
+            await moveLine(
+              newItem.productId,
+              resolvedWarehouseId,
+              -newItem.baseQuantity,
+              "SALE_UPDATE",
+              newItem.unitId,
+              -Number(newItem.quantity),
+              strictStockEnabled(),
+            );
           }
         }
 
-        // 3. Bump version and updatedAt for all affected products
         const affectedProductIds = new Set<bigint>();
-        existing.items?.forEach((i) => affectedProductIds.add(i.productId));
+        existing.items.forEach((i: any) => affectedProductIds.add(i.productId));
         resolvedItems.forEach((i) => affectedProductIds.add(i.productId));
         for (const pId of affectedProductIds) {
-          try {
-            await tx.product.update({
-              where: { id: pId },
-              data: { version: { increment: 1 }, updatedAt: new Date() },
-            });
-          } catch (_) {}
+          await tx.product.update({
+            where: { id: pId },
+            data: { version: { increment: 1 }, updatedAt: new Date() },
+          });
         }
 
-        // 4. Replace sale items
-        await tx.saleItem.deleteMany({
-          where: { saleId: targetSaleId },
-        });
-
+        await tx.saleItem.deleteMany({ where: { saleId: targetSaleId } });
         await tx.saleItem.createMany({
           data: resolvedItems.map((item) => ({
             saleId: targetSaleId,
@@ -814,45 +850,229 @@ export class SalesService {
             discount: Number(item.discount || 0),
             taxAmount: Number(item.taxAmount || 0),
             total: Number(item.total),
-            unit: item.unit || item.unitName || null,
-            unitType: item.unitType || 'base',
-            conversionRate: item.conversionRate ? Number(item.conversionRate) : null,
+            unit: item.unit,
+            unitType: item.unitType,
+            conversionRate: item.conversionRate,
+            baseQuantity: item.baseQuantity,
+            costAmount: item.costAmount,
           })),
         });
+      } else if (isOldStocked !== isNewStocked) {
+        // Status change only: stock moves when the sale enters / leaves a posted status
+        for (const oldItem of existing.items) {
+          const baseQty = round4(lineBaseQuantity(oldItem));
+          if (isNewStocked && resolvedWarehouseId) {
+            await moveLine(
+              oldItem.productId,
+              resolvedWarehouseId,
+              -baseQty,
+              "SALE_STATUS_STOCK_OUT",
+              oldItem.productUnit?.unitId ?? null,
+              -Number(oldItem.quantity),
+              strictStockEnabled(),
+            );
+          } else if (!isNewStocked && oldWarehouseId) {
+            await moveLine(
+              oldItem.productId,
+              oldWarehouseId,
+              baseQty,
+              "SALE_STATUS_STOCK_IN",
+              oldItem.productUnit?.unitId ?? null,
+              Number(oldItem.quantity),
+            );
+          }
+        }
+      } else if (
+        isOldStocked &&
+        isNewStocked &&
+        oldWarehouseId &&
+        resolvedWarehouseId &&
+        oldWarehouseId !== resolvedWarehouseId
+      ) {
+        // Warehouse change on a posted sale: move the sold stock to the new warehouse (audit SAL-07)
+        for (const oldItem of existing.items) {
+          const baseQty = round4(lineBaseQuantity(oldItem));
+          await moveLine(
+            oldItem.productId,
+            oldWarehouseId,
+            baseQty,
+            "SALE_WAREHOUSE_MOVE_IN",
+            oldItem.productUnit?.unitId ?? null,
+            Number(oldItem.quantity),
+          );
+          await moveLine(
+            oldItem.productId,
+            resolvedWarehouseId,
+            -baseQty,
+            "SALE_WAREHOUSE_MOVE_OUT",
+            oldItem.productUnit?.unitId ?? null,
+            -Number(oldItem.quantity),
+            strictStockEnabled(),
+          );
+        }
       }
 
-      // 5. Update sale fields
+      // Header fields
       const updateData: any = {};
-      if (saleData.subTotal !== undefined) updateData.subTotal = Number(saleData.subTotal);
-      if (saleData.taxTotal !== undefined) updateData.taxTotal = Number(saleData.taxTotal);
-      if (saleData.discountTotal !== undefined) updateData.discountTotal = Number(saleData.discountTotal);
-      if (saleData.grandTotal !== undefined) updateData.grandTotal = Number(saleData.grandTotal);
+      if (saleData.subTotal !== undefined)
+        updateData.subTotal = Number(saleData.subTotal);
+      if (saleData.taxTotal !== undefined)
+        updateData.taxTotal = Number(saleData.taxTotal);
+      if (saleData.discountTotal !== undefined)
+        updateData.discountTotal = Number(saleData.discountTotal);
+      if (saleData.grandTotal !== undefined)
+        updateData.grandTotal = Number(saleData.grandTotal);
+      if (shipping !== undefined) updateData.shipping = shipping;
       if (saleData.paid !== undefined) updateData.paid = Number(saleData.paid);
-      if (saleData.due !== undefined) updateData.due = Number(saleData.due);
       if (saleData.status !== undefined) updateData.status = saleData.status;
-      if (saleData.paymentStatus !== undefined) updateData.paymentStatus = saleData.paymentStatus;
       if (saleData.notes !== undefined) updateData.notes = saleData.notes;
-      if (saleData.previousDue !== undefined) updateData.previousDue = Number(saleData.previousDue);
-      if (saleData.advancePayment !== undefined) updateData.advancePayment = Number(saleData.advancePayment);
-      if (saleData.showPreviousBalance !== undefined) updateData.showPreviousBalance = Boolean(saleData.showPreviousBalance);
-      if (saleData.warehouseId !== undefined) updateData.warehouseId = resolvedWarehouseId;
+      if (saleData.previousDue !== undefined)
+        updateData.previousDue = Number(saleData.previousDue);
+      if (saleData.advancePayment !== undefined)
+        updateData.advancePayment = Number(saleData.advancePayment);
+      if (saleData.showPreviousBalance !== undefined)
+        updateData.showPreviousBalance = Boolean(saleData.showPreviousBalance);
+      if (saleData.warehouseId !== undefined)
+        updateData.warehouseId = resolvedWarehouseId;
       if (saleData.branchId !== undefined) {
         let bId: number | null = null;
         if (saleData.branchId) {
-          const br = await tx.branch.findUnique({ where: { id: Number(saleData.branchId) } });
-          bId = br ? br.id : null;
+          const br = await tx.branch.findUnique({
+            where: { id: Number(saleData.branchId) },
+          });
+          if (!br)
+            throw new BadRequestException(
+              `Branch ${saleData.branchId} not found`,
+            );
+          bId = br.id;
         }
         updateData.branchId = bId;
       }
       if (saleData.customerId !== undefined) {
         let cId: number | null = null;
         if (saleData.customerId) {
-          const cust = await tx.customer.findUnique({ where: { id: Number(saleData.customerId) } });
-          cId = cust ? cust.id : null;
+          const cust = await tx.customer.findUnique({
+            where: { id: Number(saleData.customerId) },
+          });
+          if (!cust || (cust as any).deletedAt)
+            throw new BadRequestException(
+              `Customer ${saleData.customerId} not found`,
+            );
+          cId = cust.id;
         }
         updateData.customerId = cId;
       }
-      if (saleData.saleDate !== undefined) updateData.saleDate = new Date(saleData.saleDate);
+      if (saleData.saleDate !== undefined)
+        updateData.saleDate = new Date(saleData.saleDate);
+
+      // Payment records follow the paid amount. Payments linked from elsewhere (customer advances,
+      // receipts from the Payments screen) are never edited here.
+      const targetPaid =
+        saleData.paid !== undefined
+          ? Number(saleData.paid)
+          : paymentAmount !== undefined
+            ? Number(paymentAmount)
+            : undefined;
+
+      if (targetPaid !== undefined) {
+        const allSalePayments = await tx.salePayment.findMany({
+          where: { saleId: targetSaleId, deletedAt: null },
+          include: { payment: true },
+        });
+        const isOwn = (sp: any) =>
+          !sp.payment || sp.payment.referenceNumber === existing.invoiceNumber;
+        const ownSalePayments = allSalePayments.filter(isOwn);
+        const otherLinked = allSalePayments.filter((sp: any) => !isOwn(sp));
+        const otherApplied = otherLinked.reduce(
+          (sum: number, sp: any) => sum + linkAmount(sp),
+          0,
+        );
+        const freshTarget = Math.max(
+          0,
+          Number((targetPaid - otherApplied).toFixed(2)),
+        );
+        const customerForPayment =
+          saleData.customerId !== undefined
+            ? updateData.customerId
+            : existing.customerId;
+
+        const softDeleteOwn = async (sp: any) => {
+          await tx.salePayment.delete({ where: { id: sp.id } });
+          if (sp.paymentId) {
+            await tx.payment
+              .update({
+                where: { id: sp.paymentId },
+                data: { deletedAt: new Date() },
+              })
+              .catch(() => {});
+          }
+        };
+
+        if (freshTarget <= 0) {
+          for (const sp of ownSalePayments) await softDeleteOwn(sp);
+        } else if (ownSalePayments.length > 0) {
+          const primarySp = ownSalePayments[0];
+          if (primarySp.paymentId) {
+            await tx.payment.update({
+              where: { id: primarySp.paymentId },
+              data: {
+                amount: freshTarget,
+                paymentMethod: paymentMethod
+                  ? normalizePaymentMethod(paymentMethod)
+                  : primarySp.payment?.paymentMethod || "CASH",
+                customerId: customerForPayment,
+                updatedAt: new Date(),
+              },
+            });
+            await tx.salePayment.update({
+              where: { id: primarySp.id },
+              data: { allocatedAmount: freshTarget },
+            });
+          }
+          for (let i = 1; i < ownSalePayments.length; i++)
+            await softDeleteOwn(ownSalePayments[i]);
+        } else {
+          const newPayment = await tx.payment.create({
+            data: {
+              paymentDate: new Date(),
+              amount: freshTarget,
+              paymentMethod: normalizePaymentMethod(paymentMethod),
+              referenceNumber: existing.invoiceNumber,
+              type: "receive",
+              customerId: customerForPayment,
+            },
+          });
+          await tx.salePayment.create({
+            data: {
+              saleId: targetSaleId,
+              paymentId: newPayment.id,
+              allocatedAmount: freshTarget,
+            },
+          });
+        }
+      }
+
+      // due / paymentStatus are always derived (audit SAL-03)
+      const returns = await tx.saleReturn.findMany({
+        where: { saleId: targetSaleId, deletedAt: null },
+        select: { totalAmount: true },
+      });
+      const returned = returns.reduce(
+        (s: number, r: any) => s + Number(r.totalAmount || 0),
+        0,
+      );
+      const finalGrand =
+        updateData.grandTotal !== undefined
+          ? updateData.grandTotal
+          : Number(existing.grandTotal || 0);
+      const finalPaid =
+        updateData.paid !== undefined
+          ? updateData.paid
+          : Number(existing.paid || 0);
+      Object.assign(
+        updateData,
+        derivePaymentState(finalGrand, finalPaid, returned),
+      );
 
       const updated = await tx.sale.update({
         where: { id: targetSaleId },
@@ -860,74 +1080,13 @@ export class SalesService {
         include: this.saleInclude,
       });
 
-      // 6. Synchronize Payment records with updated paid amount
-      const targetPaid = saleData.paid !== undefined
-        ? Number(saleData.paid)
-        : (paymentAmount !== undefined ? Number(paymentAmount) : undefined);
-
-      if (targetPaid !== undefined) {
-        const existingSalePayments = await tx.salePayment.findMany({
-          where: { saleId: targetSaleId, deletedAt: null },
-          include: { payment: true },
-        });
-
-        if (targetPaid <= 0) {
-          // Sale is now Unpaid -> remove linked sale payments and payment rows
-          for (const sp of existingSalePayments) {
-            await tx.salePayment.delete({ where: { id: sp.id } });
-            if (sp.paymentId) {
-              await tx.payment.delete({ where: { id: sp.paymentId } }).catch(() => {});
-            }
-          }
-        } else {
-          // Sale is Paid or Partial -> ensure payment amount matches targetPaid
-          if (existingSalePayments.length > 0) {
-            const primarySp = existingSalePayments[0];
-            if (primarySp.paymentId) {
-              await tx.payment.update({
-                where: { id: primarySp.paymentId },
-                data: {
-                  amount: targetPaid,
-                  paymentMethod: paymentMethod || "CASH",
-                  customerId: saleData.customerId !== undefined ? updateData.customerId : existing.customerId,
-                  updatedAt: new Date(),
-                },
-              });
-            }
-            // Remove any redundant extra sale payments
-            for (let i = 1; i < existingSalePayments.length; i++) {
-              const extraSp = existingSalePayments[i];
-              await tx.salePayment.delete({ where: { id: extraSp.id } });
-              if (extraSp.paymentId) {
-                await tx.payment.delete({ where: { id: extraSp.paymentId } }).catch(() => {});
-              }
-            }
-          } else {
-            // No payment existed yet, create one
-            const newPayment = await tx.payment.create({
-              data: {
-                paymentDate: new Date(),
-                amount: targetPaid,
-                paymentMethod: paymentMethod || "CASH",
-                referenceNumber: existing.invoiceNumber,
-                type: "receive",
-                customerId: saleData.customerId !== undefined ? updateData.customerId : existing.customerId,
-              },
-            });
-            await tx.salePayment.create({
-              data: {
-                saleId: targetSaleId,
-                paymentId: newPayment.id,
-              },
-            });
-          }
-        }
-      }
-
       if (existing.customerId) {
         await recalculateCustomerBalance(tx, existing.customerId);
       }
-      if (updateData.customerId && updateData.customerId !== existing.customerId) {
+      if (
+        updateData.customerId &&
+        updateData.customerId !== existing.customerId
+      ) {
         await recalculateCustomerBalance(tx, updateData.customerId);
       }
 
@@ -947,11 +1106,13 @@ export class SalesService {
 
     const idStr = String(id).trim();
     const existing = await this.prisma.sale.findFirst({
-      where: saleId !== null
-        ? { id: saleId, deletedAt: null }
-        : { invoiceNumber: idStr, deletedAt: null },
+      where:
+        saleId !== null
+          ? { id: saleId, deletedAt: null }
+          : { invoiceNumber: idStr, deletedAt: null },
       include: {
         items: {
+          where: { deletedAt: null },
           include: {
             productUnit: true,
           },
@@ -963,84 +1124,142 @@ export class SalesService {
     }
 
     return this.prisma.$transaction(async (tx) => {
-      // 1. Restore Stock (fallback to default warehouse if not specified on sale)
+      // Claim the row first so two concurrent deletes cannot both reverse stock
+      const claimed = await tx.sale.updateMany({
+        where: { id: existing.id, deletedAt: null },
+        data: { deletedAt: new Date() },
+      });
+      if (!claimed || claimed.count !== 1)
+        throw new NotFoundException("Sale not found");
+
+      // 1. Restore stock only if this sale moved it, minus what returns already put back
       let targetWarehouseId = existing.warehouseId;
       if (!targetWarehouseId) {
-        const defaultWh = await tx.warehouse.findFirst({ where: { deletedAt: null } }) || (await tx.warehouse.findFirst());
-        targetWarehouseId = defaultWh ? defaultWh.id : null;
+        targetWarehouseId = await requireWarehouseId(tx, null);
       }
 
       const existingItems: any[] = (existing as any).items || [];
-      if (targetWarehouseId && existingItems.length > 0) {
-        for (const item of existingItems) {
-          const convFactor = item.productUnit?.conversionFactor ? Number(item.productUnit.conversionFactor) : 1;
-          const baseQty = Number(item.quantity) * convFactor;
-
-          const existingStock = await tx.stockBalance.findUnique({
-            where: {
-              productId_warehouseId: {
-                productId: item.productId,
-                warehouseId: targetWarehouseId,
+      if (
+        isStockedStatus(existing.status) &&
+        targetWarehouseId &&
+        existingItems.length > 0
+      ) {
+        const returnedByProduct = new Map<string, number>();
+        if (tx.saleReturnItem?.findMany) {
+          const returnedItems = await attachProductUnits(
+            tx,
+            await tx.saleReturnItem.findMany({
+              where: {
+                saleReturn: { saleId: existing.id, deletedAt: null },
+                deletedAt: null,
               },
-            },
-          });
+            }),
+          );
+          for (const r of returnedItems as any[]) {
+            const k = r.productId.toString();
+            returnedByProduct.set(
+              k,
+              (returnedByProduct.get(k) || 0) + lineBaseQuantity(r),
+            );
+          }
+        }
 
-          if (existingStock) {
-            await tx.stockBalance.update({
-              where: { id: existingStock.id },
-              data: { quantity: Number(existingStock.quantity) + baseQty },
+        for (const item of existingItems) {
+          const soldBase = lineBaseQuantity(item);
+          const k = item.productId.toString();
+          const alreadyBack = Math.min(soldBase, returnedByProduct.get(k) || 0);
+          returnedByProduct.set(
+            k,
+            (returnedByProduct.get(k) || 0) - alreadyBack,
+          );
+          const baseQty = round4(soldBase - alreadyBack);
+
+          if (baseQty > 0) {
+            await applyStockDelta(tx, {
+              productId: item.productId,
+              warehouseId: targetWarehouseId,
+              delta: baseQty,
             });
-          } else {
-            await tx.stockBalance.create({
+            await tx.stockTransaction.create({
               data: {
                 productId: item.productId,
                 warehouseId: targetWarehouseId,
-                quantity: baseQty,
+                transactionType: "SALE_CANCELLED",
+                referenceId: `SALE-${existing.id}`,
+                unitId: item.productUnit?.unitId ?? null,
+                unitQuantity: Number(item.quantity),
+                baseQuantity: baseQty,
               },
             });
           }
-
-          // Create reversing StockTransaction
-          await tx.stockTransaction.create({
-            data: {
-              productId: item.productId,
-              warehouseId: targetWarehouseId,
-              transactionType: "SALE_CANCELLED",
-              referenceId: `SALE-${existing.id}`,
-              unitId: item.productUnit?.unitId ?? null,
-              unitQuantity: Number(item.quantity),
-              baseQuantity: baseQty,
-            },
-          });
         }
       }
 
-      // 2. Mark items soft-deleted
+      // 2. Soft-delete items, and the returns recorded against this sale together with the cash
+      //    refunds paid for them (otherwise a refund would stay in the customer ledger on its own)
       if (tx.saleItem?.updateMany) {
         await tx.saleItem.updateMany({
           where: { saleId: existing.id },
           data: { deletedAt: new Date() },
         });
       }
-
-      // 3. Mark sale payments and payments soft-deleted
-      let paymentIds: bigint[] = [];
-      if (tx.salePayment?.findMany) {
-        const salePayments = await tx.salePayment.findMany({
-          where: { saleId: existing.id },
-          select: { paymentId: true },
+      if (tx.saleReturn?.findMany) {
+        const returns: any[] = await tx.saleReturn.findMany({
+          where: { saleId: existing.id, deletedAt: null },
+          select: { id: true, returnNumber: true },
         });
-        paymentIds = salePayments.map((sp) => sp.paymentId);
+        if (returns.length > 0) {
+          const returnIds = returns.map((r) => r.id);
+          await tx.saleReturn.updateMany({
+            where: { id: { in: returnIds } },
+            data: { deletedAt: new Date() },
+          });
+          await tx.saleReturnItem.updateMany({
+            where: { saleReturnId: { in: returnIds } },
+            data: { deletedAt: new Date() },
+          });
+          const numbers = returns.map((r) => r.returnNumber).filter(Boolean);
+          if (numbers.length > 0) {
+            await voidPayments(tx, {
+              referenceNumber: { in: numbers },
+              customerId: existing.customerId ?? null,
+              type: "pay",
+            });
+          }
+        }
       }
-      if (paymentIds.length > 0 && tx.payment?.updateMany) {
-        await tx.payment.updateMany({
-          where: { id: { in: paymentIds } },
-          data: { deletedAt: new Date() },
+
+      // 3. Payments: soft-delete the receipt(s) taken with this sale; RELEASE (un-link) payments
+      //    linked from elsewhere so the customer keeps that credit.
+      if (tx.salePayment?.findMany) {
+        const salePayments: any[] = await tx.salePayment.findMany({
+          where: { saleId: existing.id, deletedAt: null },
+          include: { payment: true },
         });
+        const isOwn = (sp: any) =>
+          !sp.payment || sp.payment.referenceNumber === existing.invoiceNumber;
+        const ownIds = salePayments.filter(isOwn).map((sp) => sp.paymentId);
+        const otherLinkIds = salePayments
+          .filter((sp) => !isOwn(sp))
+          .map((sp) => sp.id);
+
+        if (ownIds.length > 0) {
+          await voidPayments(tx, { id: { in: ownIds } });
+        }
+        if (otherLinkIds.length > 0 && tx.salePayment?.deleteMany) {
+          await tx.salePayment.deleteMany({
+            where: { id: { in: otherLinkIds } },
+          });
+        }
       }
       if (existing.invoiceNumber && tx.payment?.updateMany) {
         await tx.payment.updateMany({
-          where: { referenceNumber: existing.invoiceNumber },
+          where: {
+            referenceNumber: existing.invoiceNumber,
+            customerId: existing.customerId ?? null,
+            paymentMethod: "adjustment",
+            deletedAt: null,
+          },
           data: { deletedAt: new Date() },
         });
       }
@@ -1051,13 +1270,6 @@ export class SalesService {
         });
       }
 
-      // 4. Mark sale soft-deleted
-      await tx.sale.update({
-        where: { id: existing.id },
-        data: { deletedAt: new Date() },
-      });
-
-      // 5. Update customer balance in DB
       if (existing.customerId) {
         await recalculateCustomerBalance(tx, existing.customerId);
       }

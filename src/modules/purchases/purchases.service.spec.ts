@@ -9,6 +9,7 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
   const mockTx: any = {
     product: {
       findUnique: jest.fn(),
+      update: jest.fn(),
     },
     productUnit: {
       findUnique: jest.fn(),
@@ -17,6 +18,16 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
     purchase: {
       update: jest.fn(),
       create: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      findFirst: jest.fn().mockResolvedValue(null),
+    },
+    purchaseReturn: {
+      findMany: jest.fn().mockResolvedValue([]),
+      updateMany: jest.fn(),
+    },
+    purchaseReturnItem: {
+      findMany: jest.fn().mockResolvedValue([]),
+      updateMany: jest.fn(),
     },
     purchaseItem: {
       deleteMany: jest.fn(),
@@ -27,7 +38,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       findMany: jest.fn().mockResolvedValue([]),
       updateMany: jest.fn(),
       delete: jest.fn(),
+      deleteMany: jest.fn(),
       create: jest.fn(),
+      update: jest.fn(),
     },
     payment: {
       updateMany: jest.fn(),
@@ -39,6 +52,8 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       findUnique: jest.fn(),
       update: jest.fn(),
       create: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      findMany: jest.fn().mockResolvedValue([]),
     },
     stockTransaction: {
       create: jest.fn(),
@@ -58,6 +73,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       findFirst: jest.fn(),
       findMany: jest.fn(),
       update: jest.fn(),
+    },
+    purchaseReturn: {
+      count: jest.fn().mockResolvedValue(0),
     },
     $transaction: jest.fn((cb) => cb(mockTx)),
   };
@@ -99,7 +117,10 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         warehouseId: 1,
         quantity: 30,
       });
-      mockTx.purchase.update.mockResolvedValue({ ...existingPurchase, deletedAt: new Date() });
+      mockTx.purchase.update.mockResolvedValue({
+        ...existingPurchase,
+        deletedAt: new Date(),
+      });
 
       await service.remove(purchaseId);
 
@@ -107,23 +128,18 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         where: { id: purchaseId, deletedAt: null },
         include: {
           items: {
-            include: {
-              productUnit: true,
-            },
-          },
-          returns: {
             where: { deletedAt: null },
             include: {
-              items: true,
+              productUnit: true,
             },
           },
         },
       });
 
       // Verifies stock balance is deducted: 30 - 10 = 20
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 20 },
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: -10 } },
       });
 
       // Verifies stock transaction recorded
@@ -148,8 +164,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         where: { purchaseId },
         data: { deletedAt: expect.any(Date) },
       });
-      expect(mockTx.purchase.update).toHaveBeenCalledWith({
-        where: { id: purchaseId },
+      // the purchase row is claimed (soft-deleted) atomically before stock is reversed
+      expect(mockTx.purchase.updateMany).toHaveBeenCalledWith({
+        where: { id: purchaseId, deletedAt: null },
         data: { deletedAt: expect.any(Date) },
       });
     });
@@ -178,21 +195,43 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       };
 
       mockPrisma.purchase.findFirst.mockResolvedValue(existingPurchase);
+      // re-read inside the transaction after the row lock
+      mockTx.purchase.findFirst.mockResolvedValueOnce(existingPurchase);
       mockTx.product.findUnique.mockResolvedValue({
         id: 10n,
         baseUnitId: 1,
         productUnits: [{ id: 2n, unitId: 1, conversionFactor: 1 }],
       });
-      mockTx.productUnit.findUnique.mockResolvedValue({ id: 2n, unitId: 1, conversionFactor: 1 });
+      mockTx.productUnit.findUnique.mockResolvedValue({
+        id: 2n,
+        unitId: 1,
+        conversionFactor: 1,
+      });
 
       // Stock balance exists: 50
       mockTx.stockBalance.findUnique
-        .mockResolvedValueOnce({ id: 50n, productId: 10n, warehouseId: 1, quantity: 50 }) // for reverse: 50 - 10 = 40
-        .mockResolvedValueOnce({ id: 50n, productId: 10n, warehouseId: 1, quantity: 40 }); // for new: 40 + 15 = 55
+        .mockResolvedValueOnce({
+          id: 50n,
+          productId: 10n,
+          warehouseId: 1,
+          quantity: 50,
+        }) // for reverse: 50 - 10 = 40
+        .mockResolvedValueOnce({
+          id: 50n,
+          productId: 10n,
+          warehouseId: 1,
+          quantity: 40,
+        }); // for new: 40 + 15 = 55
 
-      mockTx.purchase.update.mockResolvedValue({ id: purchaseId, grandTotal: 1500 });
+      mockTx.purchase.update.mockResolvedValue({
+        id: purchaseId,
+        grandTotal: 1500,
+      });
 
       const updateDto: any = {
+        subTotal: 1500,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 1500,
         items: [
           {
@@ -207,15 +246,15 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       await service.update(purchaseId, updateDto);
 
       // Verify reverse old stock: 50 - 10 = 40
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 40 },
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: -10 } },
       });
 
       // Verify add new stock: 40 + 15 = 55
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 55 },
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: 15 } },
       });
 
       // Verify stock transaction recorded
@@ -232,7 +271,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       });
 
       // Verify purchase items replaced
-      expect(mockTx.purchaseItem.deleteMany).toHaveBeenCalledWith({ where: { purchaseId } });
+      expect(mockTx.purchaseItem.deleteMany).toHaveBeenCalledWith({
+        where: { purchaseId },
+      });
       expect(mockTx.purchaseItem.createMany).toHaveBeenCalled();
     });
   });
@@ -269,20 +310,26 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       };
 
       mockPrisma.purchase.findFirst.mockResolvedValue(existingPurchase);
+      mockTx.purchaseReturnItem.findMany.mockResolvedValueOnce([
+        { id: 11n, productId: 10n, quantity: 4, productUnitId: null },
+      ]);
       mockTx.stockBalance.findUnique.mockResolvedValue({
         id: 50n,
         productId: 10n,
         warehouseId: 1,
         quantity: 26, // 30 originally - 4 returned = 26
       });
-      mockTx.purchase.update.mockResolvedValue({ ...existingPurchase, deletedAt: new Date() });
+      mockTx.purchase.update.mockResolvedValue({
+        ...existingPurchase,
+        deletedAt: new Date(),
+      });
 
       await service.remove(purchaseId);
 
       // Only net 6 (10 - 4 returned) should be deducted from stock: 26 - 6 = 20
-      expect(mockTx.stockBalance.update).toHaveBeenCalledWith({
-        where: { id: 50n },
-        data: { quantity: 20 },
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: -6 } },
       });
 
       expect(mockTx.stockTransaction.create).toHaveBeenCalledWith({
@@ -299,6 +346,57 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
     });
   });
 
+  describe("stock on create depends on status (BUG-05)", () => {
+    const arrange = (status: string) => {
+      mockTx.product.findUnique.mockResolvedValue({
+        id: 10n,
+        baseUnitId: 1,
+        productUnits: [{ id: 1n, unitId: 1, conversionFactor: 1 }],
+      });
+      mockTx.productUnit.findUnique.mockResolvedValue({
+        id: 1n,
+        unitId: 1,
+        conversionFactor: 1,
+      });
+      mockTx.warehouse.findUnique.mockResolvedValue({ id: 1 });
+      mockTx.purchase.create.mockResolvedValue({
+        id: 401n,
+        invoiceNumber: "PUR-401",
+        status,
+        grandTotal: 100,
+        items: [],
+      });
+      mockPrisma.purchase.findFirst.mockResolvedValue(null);
+    };
+    const dto = (status: string): any => ({
+      warehouseId: 1,
+      purchaseDate: new Date().toISOString(),
+      status,
+      subTotal: 100,
+      taxTotal: 0,
+      discountTotal: 0,
+      grandTotal: 100,
+      paid: 0,
+      items: [{ productId: "10", quantity: 5, unitPrice: 20, total: 100 }],
+    });
+
+    it("a Pending purchase does not add stock", async () => {
+      arrange("Pending");
+      await service.create(dto("Pending")).catch(() => undefined);
+      expect(mockTx.stockBalance.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("a Received purchase adds stock once, atomically", async () => {
+      arrange("Received");
+      await service.create(dto("Received")).catch(() => undefined);
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledTimes(1);
+      expect(mockTx.stockBalance.updateMany).toHaveBeenCalledWith({
+        where: { productId: 10n, warehouseId: 1 },
+        data: { quantity: { increment: 5 } },
+      });
+    });
+  });
+
   describe("create with supplier balance adjustment", () => {
     it("should create payment with type receive when previous due is higher than existing balance", async () => {
       mockTx.product.findUnique.mockResolvedValue({
@@ -306,10 +404,16 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         baseUnitId: 1,
         productUnits: [{ id: 1n, unitId: 1, conversionFactor: 1 }],
       });
-      mockTx.productUnit.findUnique.mockResolvedValue({ id: 1n, unitId: 1, conversionFactor: 1 });
+      mockTx.productUnit.findUnique.mockResolvedValue({
+        id: 1n,
+        unitId: 1,
+        conversionFactor: 1,
+      });
       mockTx.warehouse.findUnique.mockResolvedValue({ id: 1 });
       mockTx.supplier = {
-        findUnique: jest.fn().mockResolvedValue({ id: 5, outstandingBalance: 100 }),
+        findUnique: jest
+          .fn()
+          .mockResolvedValue({ id: 5, outstandingBalance: 100 }),
         update: jest.fn(),
       };
       mockTx.purchase.create.mockResolvedValue({
@@ -318,7 +422,10 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         grandTotal: 1000,
         supplierId: 5,
       });
-      mockTx.stockBalance.findUnique.mockResolvedValue({ id: 50n, quantity: 10 });
+      mockTx.stockBalance.findUnique.mockResolvedValue({
+        id: 50n,
+        quantity: 10,
+      });
       mockTx.payment.create.mockResolvedValue({ id: 101n, amount: 50 });
 
       // Mock supplier for ledger recalculation
@@ -340,10 +447,14 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         supplierId: 5,
         warehouseId: 1,
         purchaseDate: new Date().toISOString(),
+        subTotal: 1000,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 1000,
         paid: 0,
         showPreviousBalance: true,
         previousDue: 150, // 150 - 100 = +50 delta
+        balanceAdjustment: 50, // adjustments must be explicit (audit SAL-02)
         advancePayment: 0,
         items: [
           {
@@ -374,10 +485,16 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         baseUnitId: 1,
         productUnits: [{ id: 1n, unitId: 1, conversionFactor: 1 }],
       });
-      mockTx.productUnit.findUnique.mockResolvedValue({ id: 1n, unitId: 1, conversionFactor: 1 });
+      mockTx.productUnit.findUnique.mockResolvedValue({
+        id: 1n,
+        unitId: 1,
+        conversionFactor: 1,
+      });
       mockTx.warehouse.findUnique.mockResolvedValue({ id: 1 });
       mockTx.supplier = {
-        findUnique: jest.fn().mockResolvedValue({ id: 5, outstandingBalance: 100 }),
+        findUnique: jest
+          .fn()
+          .mockResolvedValue({ id: 5, outstandingBalance: 100 }),
         update: jest.fn(),
       };
       mockTx.purchase.create.mockResolvedValue({
@@ -386,7 +503,10 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         grandTotal: 1000,
         supplierId: 5,
       });
-      mockTx.stockBalance.findUnique.mockResolvedValue({ id: 50n, quantity: 10 });
+      mockTx.stockBalance.findUnique.mockResolvedValue({
+        id: 50n,
+        quantity: 10,
+      });
       mockTx.payment.create.mockResolvedValue({ id: 102n, amount: 40 });
 
       mockTx.supplier.findUnique.mockResolvedValue({
@@ -407,10 +527,14 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         supplierId: 5,
         warehouseId: 1,
         purchaseDate: new Date().toISOString(),
+        subTotal: 1000,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 1000,
         paid: 0,
         showPreviousBalance: true,
         previousDue: 60, // 60 - 100 = -40 delta
+        balanceAdjustment: -40,
         advancePayment: 0,
         items: [
           {
@@ -453,6 +577,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         supplierId: 5,
         warehouseId: 1,
         purchaseDate: new Date().toISOString(),
+        subTotal: 1000,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 1000,
         paid: 0,
         clientRequestId: "req_duplicate_test_1",
@@ -474,7 +601,7 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
             clientRequestId: "req_duplicate_test_1",
             deletedAt: null,
           }),
-        })
+        }),
       );
       // Ensure $transaction was skipped completely
       expect(mockPrisma.$transaction).not.toHaveBeenCalled();
@@ -486,7 +613,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       mockPrisma.purchase.findFirst.mockResolvedValueOnce(null);
 
       // Transaction throws P2002 unique constraint error
-      const p2002Error: any = new Error("Unique constraint failed on the fields: (`clientRequestId`)");
+      const p2002Error: any = new Error(
+        "Unique constraint failed on the fields: (`clientRequestId`)",
+      );
       p2002Error.code = "P2002";
       mockPrisma.$transaction.mockRejectedValueOnce(p2002Error);
 
@@ -505,6 +634,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         supplierId: 5,
         warehouseId: 1,
         purchaseDate: new Date().toISOString(),
+        subTotal: 500,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 500,
         paid: 0,
         clientRequestId: "req_duplicate_race_1",
@@ -530,13 +662,25 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         baseUnitId: 1,
         productUnits: [{ id: 1n, unitId: 1, conversionFactor: 1 }],
       });
-      mockTx.productUnit.findUnique.mockResolvedValue({ id: 1n, unitId: 1, conversionFactor: 1 });
+      mockTx.productUnit.findUnique.mockResolvedValue({
+        id: 1n,
+        unitId: 1,
+        conversionFactor: 1,
+      });
       mockTx.warehouse.findUnique.mockResolvedValue({ id: 1 });
       mockTx.supplier = {
-        findUnique: jest.fn().mockResolvedValue({ id: 5, outstandingBalance: 0, payments: [], purchases: [] }),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 5,
+          outstandingBalance: 0,
+          payments: [],
+          purchases: [],
+        }),
         update: jest.fn(),
       };
-      mockTx.stockBalance.findUnique.mockResolvedValue({ id: 50n, quantity: 10 });
+      mockTx.stockBalance.findUnique.mockResolvedValue({
+        id: 50n,
+        quantity: 10,
+      });
       mockTx.payment.create.mockResolvedValue({ id: 101n, amount: 0 });
 
       const createdPurchase = {
@@ -553,6 +697,9 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
         supplierId: 5,
         warehouseId: 1,
         purchaseDate: new Date().toISOString(),
+        subTotal: 1000,
+        taxTotal: 0,
+        discountTotal: 0,
         grandTotal: 1000,
         paid: 0,
         clientRequestId: "req_retry_3_times",
@@ -578,7 +725,7 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
           data: expect.objectContaining({
             clientRequestId: "req_retry_3_times",
           }),
-        })
+        }),
       );
 
       // Subsequent calls return existingPurchase for both clientRequestId check and findOne

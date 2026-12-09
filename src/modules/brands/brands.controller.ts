@@ -13,15 +13,18 @@ import { BrandsService } from "./brands.service";
 import { CreateBrandDto } from "./dto/create-brand.dto";
 import { UpdateBrandDto } from "./dto/update-brand.dto";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
+import { PermissionsGuard } from "../auth/guards/permissions.guard";
+import { Permissions } from "../auth/decorators/permissions.decorator";
 
 @ApiTags("Brands")
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("brands")
 export class BrandsController {
   constructor(private readonly service: BrandsService) {}
 
   @ApiOperation({ summary: "Create a new brand" })
+  @Permissions("products:create|products:edit")
   @Post()
   create(@Body() createDto: CreateBrandDto) {
     return this.service.create(createDto);
@@ -40,12 +43,14 @@ export class BrandsController {
   }
 
   @ApiOperation({ summary: "Update a brand by id" })
+  @Permissions("products:edit")
   @Patch(":id")
   update(@Param("id") id: string, @Body() updateDto: UpdateBrandDto) {
     return this.service.update(+id, updateDto);
   }
 
   @ApiOperation({ summary: "Delete a brand by id" })
+  @Permissions("products:delete")
   @Delete(":id")
   remove(@Param("id") id: string) {
     return this.service.remove(+id);

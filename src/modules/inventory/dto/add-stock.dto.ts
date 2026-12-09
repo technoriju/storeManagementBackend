@@ -7,7 +7,10 @@ export class AddStockDto {
   @IsNumericId()
   productId: string | number;
 
-  @ApiPropertyOptional({ description: "Warehouse ID (optional, defaults to primary warehouse)", example: 1 })
+  @ApiPropertyOptional({
+    description: "Warehouse ID (optional, defaults to primary warehouse)",
+    example: 1,
+  })
   @IsOptional()
   @IsNumericId()
   warehouseId?: string | number;
@@ -17,22 +20,34 @@ export class AddStockDto {
   @Min(0.0001)
   quantity: number;
 
-  @ApiPropertyOptional({ description: "Reason for stock addition", example: "Direct stock in" })
+  @ApiPropertyOptional({
+    description: "Reason for stock addition",
+    example: "Direct stock in",
+  })
   @IsOptional()
   @IsString()
   reason?: string;
 
-  @ApiPropertyOptional({ description: "Reference number or batch code", example: "REF-2026-001" })
+  @ApiPropertyOptional({
+    description: "Reference number or batch code",
+    example: "REF-2026-001",
+  })
   @IsOptional()
   @IsString()
   reference?: string;
 
-  @ApiPropertyOptional({ description: "Unit cost/price for this stock in", example: 120.5 })
+  @ApiPropertyOptional({
+    description: "Unit cost/price for this stock in",
+    example: 120.5,
+  })
   @IsOptional()
   @IsNumber()
   unitCost?: number;
 
-  @ApiPropertyOptional({ description: "Optional notes", example: "Manual restocking" })
+  @ApiPropertyOptional({
+    description: "Optional notes",
+    example: "Manual restocking",
+  })
   @IsOptional()
   @IsString()
   notes?: string;

@@ -2,6 +2,10 @@ import { Test, TestingModule } from "@nestjs/testing";
 import { AuthController } from "./auth.controller";
 import { AuthService } from "./auth.service";
 import { UnauthorizedException } from "@nestjs/common";
+import { GUARDS_METADATA } from "@nestjs/common/constants";
+import { JwtAuthGuard } from "./guards/jwt-auth.guard";
+import { RolesGuard } from "./guards/roles.guard";
+import { ROLES_KEY } from "./decorators/roles.decorator";
 
 describe("AuthController", () => {
   let controller: AuthController;
@@ -72,6 +76,17 @@ describe("AuthController", () => {
       const result = await controller.logout({ refreshToken: "refresh-tok" });
       expect(mockAuthService.logout).toHaveBeenCalledWith("refresh-tok");
       expect(result).toEqual({ success: true });
+    });
+  });
+
+  describe("register", () => {
+    it("should not be public: requires JWT and the Super Admin role", () => {
+      const handler = AuthController.prototype.register;
+      const guards = Reflect.getMetadata(GUARDS_METADATA, handler) || [];
+      expect(guards).toEqual(
+        expect.arrayContaining([JwtAuthGuard, RolesGuard]),
+      );
+      expect(Reflect.getMetadata(ROLES_KEY, handler)).toEqual(["Super Admin"]);
     });
   });
 });

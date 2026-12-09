@@ -1,4 +1,9 @@
-import { Injectable, CanActivate, ExecutionContext } from "@nestjs/common";
+import {
+  Injectable,
+  CanActivate,
+  ExecutionContext,
+  ForbiddenException,
+} from "@nestjs/common";
 import { Reflector } from "@nestjs/core";
 import { PERMISSIONS_KEY } from "../decorators/permissions.decorator";
 
@@ -16,7 +21,9 @@ export class PermissionsGuard implements CanActivate {
     }
     const { user } = context.switchToHttp().getRequest();
     if (!user || !user.permissions) {
-      return false;
+      throw new ForbiddenException(
+        "You do not have permission to perform this action",
+      );
     }
 
     // Wildcard support: if user.permissions includes '*', grant access to all
@@ -24,8 +31,15 @@ export class PermissionsGuard implements CanActivate {
       return true;
     }
 
-    return requiredPermissions.every((permission) =>
-      user.permissions.includes(permission),
+    // Each entry must be satisfied; "a|b" inside one entry means either permission is enough
+    const ok = requiredPermissions.every((permission) =>
+      permission.split("|").some((p) => user.permissions.includes(p.trim())),
     );
+    if (!ok) {
+      throw new ForbiddenException(
+        `Missing permission: ${requiredPermissions.join(", ")}`,
+      );
+    }
+    return true;
   }
 }

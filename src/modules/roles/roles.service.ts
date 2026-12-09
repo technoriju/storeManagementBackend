@@ -11,7 +11,10 @@ import { CreateRoleDto, UpdateRoleDto } from "./dto/roles.dto";
 export class RolesService {
   constructor(private prisma: PrismaService) {}
 
-  private async resolvePermissionIds(dto: { permissionIds?: number[]; permissions?: string[] }): Promise<number[] | undefined> {
+  private async resolvePermissionIds(dto: {
+    permissionIds?: number[];
+    permissions?: string[];
+  }): Promise<number[] | undefined> {
     if (dto.permissionIds !== undefined && Array.isArray(dto.permissionIds)) {
       return Array.from(new Set(dto.permissionIds.map(Number)));
     }
@@ -162,7 +165,9 @@ export class RolesService {
         },
       });
       if (nameConflict) {
-        throw new ConflictException(`Role with name '${dto.name}' already exists`);
+        throw new ConflictException(
+          `Role with name '${dto.name}' already exists`,
+        );
       }
     }
 
@@ -170,7 +175,8 @@ export class RolesService {
       where: { id },
       data: {
         name: dto.name ?? role.name,
-        description: dto.description !== undefined ? dto.description : role.description,
+        description:
+          dto.description !== undefined ? dto.description : role.description,
       },
     });
 
