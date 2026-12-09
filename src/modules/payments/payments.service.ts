@@ -7,6 +7,7 @@ import {
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreatePaymentDto } from "./dto/create-payment.dto";
 import { UpdatePaymentDto } from "./dto/update-payment.dto";
+import { QueryPaymentsDto } from "./dto/query-payments.dto";
 import { recalculateCustomerBalance } from "../customers/customers.service";
 import { recalculateSupplierBalance } from "../suppliers/suppliers.service";
 import { POSTED_STATUS_VALUES } from "../inventory/stock-ledger.helper";
@@ -384,9 +385,30 @@ export class PaymentsService {
     }
   }
 
-  async findAll() {
+  async findAll(query: QueryPaymentsDto = {}) {
+    const where: any = { deletedAt: null };
+    if (query.customerId) where.customerId = Number(query.customerId);
+    if (query.supplierId) where.supplierId = Number(query.supplierId);
+
+    // Same whole-day range rule as the reports module
+    const paymentDate: { gte?: Date; lte?: Date } = {};
+    if (query.startDate) {
+      const s = new Date(query.startDate);
+      if (isNaN(s.getTime()))
+        throw new BadRequestException("Invalid startDate");
+      s.setHours(0, 0, 0, 0);
+      paymentDate.gte = s;
+    }
+    if (query.endDate) {
+      const e = new Date(query.endDate);
+      if (isNaN(e.getTime())) throw new BadRequestException("Invalid endDate");
+      e.setHours(23, 59, 59, 999);
+      paymentDate.lte = e;
+    }
+    if (paymentDate.gte || paymentDate.lte) where.paymentDate = paymentDate;
+
     const items = await this.prisma.payment.findMany({
-      where: { deletedAt: null },
+      where,
       include: {
         customer: true,
         supplier: true,
