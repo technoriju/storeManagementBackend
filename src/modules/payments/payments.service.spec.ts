@@ -165,3 +165,54 @@ describe("PaymentsService - invoice sync on edit/delete (BUG-12)", () => {
     expect((service as any).sync).toBeUndefined();
   });
 });
+
+describe("PaymentsService.findAll - customer/supplier/date filters", () => {
+  let service: PaymentsService;
+  let prisma: any;
+
+  beforeEach(async () => {
+    prisma = { payment: { findMany: jest.fn().mockResolvedValue([]) } };
+    const mod = await Test.createTestingModule({
+      providers: [
+        PaymentsService,
+        { provide: PrismaService, useValue: prisma },
+      ],
+    }).compile();
+    service = mod.get(PaymentsService);
+  });
+
+  const whereOf = () => prisma.payment.findMany.mock.calls[0][0].where;
+
+  it("returns all non-deleted payments when no filter is given", async () => {
+    await service.findAll();
+    expect(whereOf()).toEqual({ deletedAt: null });
+  });
+
+  it("filters by customerId and supplierId", async () => {
+    await service.findAll({ customerId: 5, supplierId: 7 });
+    expect(whereOf()).toEqual({
+      deletedAt: null,
+      customerId: 5,
+      supplierId: 7,
+    });
+  });
+
+  it("filters by whole-day payment date range", async () => {
+    await service.findAll({ startDate: "2026-12-01", endDate: "2026-12-09" });
+    const { gte, lte } = whereOf().paymentDate;
+    expect([gte.getHours(), gte.getMinutes(), gte.getSeconds()]).toEqual([
+      0, 0, 0,
+    ]);
+    expect([lte.getHours(), lte.getMinutes(), lte.getSeconds()]).toEqual([
+      23, 59, 59,
+    ]);
+    expect(lte.getTime()).toBeGreaterThan(gte.getTime());
+  });
+
+  it("rejects an invalid date", async () => {
+    await expect(service.findAll({ startDate: "not-a-date" })).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(prisma.payment.findMany).not.toHaveBeenCalled();
+  });
+});
