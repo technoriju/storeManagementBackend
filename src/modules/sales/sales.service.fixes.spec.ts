@@ -1,5 +1,5 @@
 import { Test } from "@nestjs/testing";
-import { ConflictException } from "@nestjs/common";
+import { BadRequestException, ConflictException } from "@nestjs/common";
 import { SalesService } from "./sales.service";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 
@@ -458,6 +458,47 @@ describe("SalesService - audit regression tests", () => {
       expect(tx.salePayment.delete).not.toHaveBeenCalledWith({
         where: { id: 1n },
       });
+    });
+
+    it("rejects lowering 'paid' below payments received elsewhere and changes nothing", async () => {
+      prisma.sale.findFirst.mockResolvedValue(existing("Completed"));
+      tx.salePayment.findMany.mockResolvedValue([
+        {
+          id: 1n,
+          paymentId: 100n,
+          allocatedAmount: 200,
+          payment: { id: 100n, amount: 200, referenceNumber: "RCPT-9" },
+        },
+      ]);
+      await expect(
+        service.update(1n, { paid: 100 } as any),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(tx.payment.update).not.toHaveBeenCalled();
+      expect(tx.sale.update).not.toHaveBeenCalled();
+    });
+
+    it("paymentAmount without paid also sets the sale's paid / due", async () => {
+      prisma.sale.findFirst.mockResolvedValue({
+        ...existing("Completed"),
+        grandTotal: 500,
+        paid: 0,
+      });
+      tx.sale.update.mockResolvedValue({ id: 1n, items: [] });
+      await service.update(1n, { paymentAmount: 150 } as any);
+      expect(tx.payment.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ amount: 150 }),
+        }),
+      );
+      expect(tx.sale.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            paid: 150,
+            due: 350,
+            paymentStatus: "Partial",
+          }),
+        }),
+      );
     });
   });
 

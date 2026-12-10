@@ -1054,7 +1054,17 @@ export class PurchasesService {
         .filter((l: any) => !isOwn(l))
         .reduce((s: number, l: any) => s + linkAmount(l), 0);
 
+      // A renamed bill keeps its own payment: new or kept payments carry the new bill number
+      const billNo = updateData.invoiceNumber ?? existing.invoiceNumber;
+
       if (purchaseData.paid !== undefined) {
+        // Payments recorded elsewhere are not edited here, so paid cannot drop below them: the
+        // bill would show a larger due than the supplier ledger.
+        if (Number(purchaseData.paid) + 0.005 < otherApplied) {
+          throw new BadRequestException(
+            `Paid ${Number(purchaseData.paid).toFixed(2)} is less than the ${otherApplied.toFixed(2)} already paid on this bill through other payments (advance / Payments screen). Edit or delete those payments instead.`,
+          );
+        }
         const freshTarget = Math.max(
           0,
           Number((Number(purchaseData.paid) - otherApplied).toFixed(2)),
@@ -1095,7 +1105,7 @@ export class PurchasesService {
               paymentDate: updateData.purchaseDate || new Date(),
               amount: freshTarget,
               paymentMethod: normalizePaymentMethod(paymentMethod),
-              referenceNumber: existing.invoiceNumber,
+              referenceNumber: billNo,
               type: "pay",
               supplierId: supplierForPayment,
             },
@@ -1115,7 +1125,7 @@ export class PurchasesService {
             paymentDate: new Date(),
             amount: payAmt,
             paymentMethod: normalizePaymentMethod(paymentMethod),
-            referenceNumber: existing.invoiceNumber,
+            referenceNumber: billNo,
             type: "pay",
             supplierId: supplierForPayment,
           },
@@ -1130,6 +1140,15 @@ export class PurchasesService {
         updateData.paid = Number(
           (Number(existing.paid || 0) + payAmt).toFixed(2),
         );
+      }
+      if (billNo !== existing.invoiceNumber && ownLinks.length > 0) {
+        await tx.payment.updateMany({
+          where: {
+            id: { in: ownLinks.map((l: any) => l.paymentId) },
+            deletedAt: null,
+          },
+          data: { referenceNumber: billNo },
+        });
       }
 
       // due / paymentStatus always derived (audit SAL-03)

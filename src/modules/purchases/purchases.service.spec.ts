@@ -276,6 +276,47 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       });
       expect(mockTx.purchaseItem.createMany).toHaveBeenCalled();
     });
+
+    const billWithPayment = (ref: string) => {
+      const bill = {
+        id: 201n,
+        invoiceNumber: "PB-1",
+        warehouseId: 1,
+        grandTotal: 500,
+        paid: 150,
+        deletedAt: null,
+        items: [],
+      };
+      mockPrisma.purchase.findFirst.mockResolvedValue(bill);
+      mockTx.purchase.findFirst.mockResolvedValueOnce(bill);
+      mockTx.purchasePayment.findMany.mockResolvedValue([
+        {
+          id: 7n,
+          paymentId: 70n,
+          allocatedAmount: 150,
+          payment: { id: 70n, amount: 150, referenceNumber: ref },
+        },
+      ]);
+      mockTx.purchase.update.mockResolvedValue({ id: 201n });
+    };
+
+    it("rejects lowering 'paid' below payments made elsewhere and changes nothing", async () => {
+      billWithPayment("PAY-SCREEN");
+      await expect(service.update(201n, { paid: 50 } as any)).rejects.toThrow(
+        /already paid on this bill/,
+      );
+      expect(mockTx.payment.update).not.toHaveBeenCalled();
+      expect(mockTx.purchase.update).not.toHaveBeenCalled();
+    });
+
+    it("renaming the bill carries its own payment to the new bill number", async () => {
+      billWithPayment("PB-1");
+      await service.update(201n, { invoiceNumber: "PB-2" } as any);
+      expect(mockTx.payment.updateMany).toHaveBeenCalledWith({
+        where: { id: { in: [70n] }, deletedAt: null },
+        data: { referenceNumber: "PB-2" },
+      });
+    });
   });
 
   describe("remove with active returns", () => {
