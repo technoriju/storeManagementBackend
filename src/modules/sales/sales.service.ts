@@ -975,6 +975,8 @@ export class SalesService {
             : undefined;
 
       if (targetPaid !== undefined) {
+        // paymentAmount alone is the same absolute target as paid; the sale must record it too
+        updateData.paid = targetPaid;
         const allSalePayments = await tx.salePayment.findMany({
           where: { saleId: targetSaleId, deletedAt: null },
           include: { payment: true },
@@ -987,6 +989,13 @@ export class SalesService {
           (sum: number, sp: any) => sum + linkAmount(sp),
           0,
         );
+        // Those payments are not edited here, so paid cannot drop below them: the sale would
+        // show a larger due than the customer ledger.
+        if (targetPaid + 0.005 < otherApplied) {
+          throw new BadRequestException(
+            `Paid ${targetPaid.toFixed(2)} is less than the ${otherApplied.toFixed(2)} already received for this sale through other payments (advance / Payments screen). Edit or delete those payments instead.`,
+          );
+        }
         const freshTarget = Math.max(
           0,
           Number((targetPaid - otherApplied).toFixed(2)),
