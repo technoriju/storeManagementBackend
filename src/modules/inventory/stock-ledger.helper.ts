@@ -341,6 +341,18 @@ export async function attachProductUnits<
 }
 
 /**
+ * Cost of one stock unit: the average cost, or the product's own purchase price while nothing has
+ * been bought through a purchase yet (opening stock). null = not known.
+ */
+export function stockUnitCost(product: any): number | null {
+  if (product?.averageCost !== null && product?.averageCost !== undefined)
+    return Number(product.averageCost);
+  return Number(product?.purchasePrice) > 0
+    ? Number(product.purchasePrice)
+    : null;
+}
+
+/**
  * Weighted average cost per stock unit (audit PUR-02). Call BEFORE the stock-in is applied.
  * lineNetCost = line total excluding tax (what the goods cost), baseQty = stock units received.
  * Negative on-hand stock is treated as zero so an oversold product does not distort the average.
@@ -354,7 +366,7 @@ export async function updateAverageCost(
   if (!(baseQty > 0) || !(lineNetCost >= 0) || !tx.product?.findUnique) return;
   const product = await tx.product.findUnique({
     where: { id: productId },
-    select: { averageCost: true },
+    select: { averageCost: true, purchasePrice: true },
   });
   const balances = tx.stockBalance?.findMany
     ? await tx.stockBalance.findMany({ where: { productId } })
@@ -367,10 +379,7 @@ export async function updateAverageCost(
     ),
   );
   const unitCost = lineNetCost / baseQty;
-  const oldAvg =
-    product?.averageCost !== null && product?.averageCost !== undefined
-      ? Number(product.averageCost)
-      : null;
+  const oldAvg = stockUnitCost(product);
   const newAvg =
     oldAvg === null || onHand === 0
       ? unitCost

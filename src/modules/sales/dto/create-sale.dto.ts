@@ -142,4 +142,9 @@ export class CreateSaleDto {
   @IsOptional()
   @IsNumber()
   balanceAdjustment?: number;
+
+  /** Cash really taken with this bill (advance not included; may also pay older bills). */
+  @IsOptional()
+  @IsNumber()
+  cashReceived?: number;
 }

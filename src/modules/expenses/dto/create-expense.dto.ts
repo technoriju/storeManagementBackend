@@ -52,4 +52,9 @@ export class CreateExpenseDto {
   @IsString()
   @IsOptional()
   status?: string;
+
+  /** Stable id of this create on the device: a request sent again returns the saved record */
+  @IsOptional()
+  @IsString()
+  clientRequestId?: string;
 }

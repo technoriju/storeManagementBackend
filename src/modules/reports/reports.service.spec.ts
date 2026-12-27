@@ -15,6 +15,8 @@ describe("ReportsService", () => {
           taxTotal: 180,
           discountTotal: 50,
           grandTotal: 1130,
+          paid: 1000,
+          due: 130,
         },
       }),
       count: jest.fn().mockResolvedValue(5),
@@ -35,7 +37,7 @@ describe("ReportsService", () => {
             {
               payment: {
                 id: "p-1",
-                amount: 1130,
+                amount: 1500,
                 paymentMethod: "CASH",
                 paymentDate: new Date(),
               },
@@ -55,6 +57,9 @@ describe("ReportsService", () => {
           taxTotal: 180,
           discountTotal: 50,
           grandTotal: 1130,
+          paid: 1000,
+          due: 130,
+          paymentStatus: "Partial",
           status: "COMPLETED",
         },
       ]),
@@ -93,9 +98,15 @@ describe("ReportsService", () => {
           taxTotal: 144,
           discountTotal: 0,
           grandTotal: 944,
+          paid: 500,
+          due: 444,
+          paymentStatus: "Partial",
           status: "COMPLETED",
         },
       ]),
+    },
+    income: {
+      aggregate: jest.fn().mockResolvedValue({ _sum: { amount: 70 } }),
     },
     expense: {
       aggregate: jest.fn().mockResolvedValue({
@@ -176,12 +187,13 @@ describe("ReportsService", () => {
           phone: "1234567890",
           gstin: "29ABCDE1234F1Z5",
           creditLimit: 5000,
+          payments: [
+            { type: "receive", amount: 700 },
+            { type: "pay", amount: 100 },
+          ],
           sales: [
-            {
-              grandTotal: 1000,
-              payments: [{ payment: { amount: 600 } }],
-              returns: [{ totalAmount: 100 }],
-            },
+            { grandTotal: 600, returns: [{ totalAmount: 100 }] },
+            { grandTotal: 400, returns: [] },
           ],
         },
       ]),
@@ -193,13 +205,8 @@ describe("ReportsService", () => {
           name: "Supplier 1",
           phone: "9876543210",
           gstin: "29XYZDE1234F1Z5",
-          purchases: [
-            {
-              grandTotal: 2000,
-              payments: [{ payment: { amount: 1200 } }],
-              returns: [{ totalAmount: 200 }],
-            },
-          ],
+          payments: [{ type: "pay", amount: 1200 }],
+          purchases: [{ grandTotal: 2000, returns: [{ totalAmount: 200 }] }],
         },
       ]),
     },
@@ -208,14 +215,25 @@ describe("ReportsService", () => {
         _count: { id: 3 },
         _sum: { amount: 2330 },
       }),
-      groupBy: jest.fn().mockResolvedValue([
-        { paymentMethod: "CASH", _sum: { amount: 1130 }, _count: { id: 1 } },
-        {
-          paymentMethod: "BANK_TRANSFER",
-          _sum: { amount: 1200 },
-          _count: { id: 2 },
-        },
-      ]),
+      groupBy: jest.fn().mockImplementation(async ({ by }) =>
+        by[0] === "type"
+          ? [
+              { type: "receive", _sum: { amount: 1130 } },
+              { type: "pay", _sum: { amount: 1200 } },
+            ]
+          : [
+              {
+                paymentMethod: "CASH",
+                _sum: { amount: 1130 },
+                _count: { id: 1 },
+              },
+              {
+                paymentMethod: "BANK_TRANSFER",
+                _sum: { amount: 1200 },
+                _count: { id: 2 },
+              },
+            ],
+      ),
       count: jest.fn().mockResolvedValue(3),
       findMany: jest.fn().mockResolvedValue([
         {
@@ -253,6 +271,7 @@ describe("ReportsService", () => {
       ]),
     },
     product: {
+      count: jest.fn().mockResolvedValue(0),
       findMany: jest.fn().mockResolvedValue([
         {
           id: "prod-1",
@@ -295,6 +314,20 @@ describe("ReportsService", () => {
     expect(res.summary.totalGrandTotal).toBe(1130);
     expect(res.data.length).toBe(1);
     expect(res.data[0].invoiceNumber).toBe("INV-001");
+    // The bill's own part of a payment that covers several bills
+    expect(res.data[0].paidAmount).toBe(1000);
+    expect(res.data[0].dueAmount).toBe(130);
+    expect(res.summary.totalDue).toBe(130);
+  });
+
+  it("1b. should count only completed bills unless a status is asked for", async () => {
+    await service.getSalesReport({});
+    let [args] = mockPrisma.sale.aggregate.mock.lastCall as any;
+    expect(args.where.status.in).toContain("Completed");
+    expect(args.where.status.in).not.toContain("Pending");
+    await service.getSalesReport({ status: "Pending" } as any);
+    [args] = mockPrisma.sale.aggregate.mock.lastCall as any;
+    expect(args.where.status).toBe("Pending");
   });
 
   it("2. should return purchase report", async () => {
@@ -314,11 +347,128 @@ describe("ReportsService", () => {
     expect(res.summary.netProfit).toBeDefined();
   });
 
+  it("3b. net profit = gross profit + other income - expenses", async () => {
+    const { summary } = await service.getProfitReport({});
+    expect(summary.otherIncome).toBeGreaterThan(0);
+    expect(summary.netProfit).toBeCloseTo(
+      summary.grossProfit + summary.otherIncome - summary.totalExpenses,
+      2,
+    );
+  });
+
+  it("3c. product report: without tax, less returns, totals over all pages", async () => {
+    const product = { averageCost: 80, prices: [], stockBalances: [] };
+    const line = {
+      deletedAt: null,
+      quantity: 10,
+      baseQuantity: 10,
+      productUnit: null,
+      product,
+    };
+    const db = {
+      product: {
+        count: async () => 2,
+        // Page 1 shows only the first of the two products
+        findMany: async () => [{ ...product, id: 1n, name: "Rice" }],
+      },
+      saleItem: {
+        findMany: async () => [
+          {
+            ...line,
+            saleId: 1n,
+            productId: 1n,
+            total: 1180,
+            taxAmount: 180,
+            costAmount: 700,
+          },
+          {
+            ...line,
+            saleId: 1n,
+            productId: 2n,
+            total: 1000,
+            taxAmount: 0,
+            costAmount: null,
+          },
+        ],
+      },
+      saleReturnItem: {
+        findMany: async () => [
+          {
+            productId: 1n,
+            quantity: 1,
+            baseQuantity: 1,
+            total: 118,
+            taxAmount: 18,
+            saleReturn: { saleId: 1n },
+          },
+        ],
+      },
+    };
+    const res = await new ReportsService(db as any).getProductReport({
+      page: 1,
+      limit: 1,
+    } as any);
+    expect(res.data).toHaveLength(1);
+    expect(res.data[0]).toMatchObject({
+      unitsSold: 9,
+      revenue: 900,
+      cost: 630,
+      profit: 270,
+      margin: 30,
+    });
+    expect(res.summary).toMatchObject({
+      totalUnitsSold: 19,
+      totalRevenue: 1900,
+      totalCost: 1430,
+      totalProfit: 470,
+    });
+  });
+
   it("4. should return stock report", async () => {
     const res = await service.getStockReport({});
     expect(res.summary.totalQuantity).toBe(150);
     expect(res.data.length).toBe(1);
     expect(res.data[0].productName).toBe("Product 1");
+  });
+
+  it("4b. stock report lists products that never had stock, as out of stock", async () => {
+    const product = (id: number, name: string) => ({
+      id,
+      name,
+      purchasePrice: 10,
+      lowStockLevel: null,
+      prices: [],
+    });
+    const db = {
+      stockBalance: {
+        aggregate: jest.fn().mockResolvedValue({ _sum: { quantity: 50 } }),
+        count: jest.fn().mockResolvedValue(1),
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 1,
+            productId: 1,
+            quantity: 50,
+            warehouse: { name: "Main" },
+            product: product(1, "Rice"),
+          },
+        ]),
+      },
+      product: {
+        count: jest.fn().mockResolvedValue(1),
+        findMany: jest.fn().mockResolvedValue([product(2, "Soap")]),
+      },
+    };
+    const res = await new ReportsService(db as any).getStockReport({} as any);
+    expect(res.summary).toMatchObject({
+      totalRecords: 2,
+      totalQuantity: 50,
+      lowStockCount: 1,
+    });
+    expect(res.data.map((r: any) => [r.productName, r.quantity])).toEqual([
+      ["Rice", 50],
+      ["Soap", 0],
+    ]);
+    expect(res.data[1].status).toBe("OUT_OF_STOCK");
   });
 
   it("5. should return stock ledger", async () => {
@@ -347,6 +497,11 @@ describe("ReportsService", () => {
     expect(res.summary.totalPaymentsCount).toBe(3);
     expect(res.summary.totalAmount).toBe(2330);
     expect(res.data[0].type).toBe("RECEIVED");
+    expect(res.summary.totalReceived).toBe(1130);
+    expect(res.summary.totalPaid).toBe(1200);
+    // A balance correction is no money
+    const [args] = mockPrisma.payment.aggregate.mock.lastCall as any;
+    expect(args.where.NOT).toEqual({ paymentMethod: "adjustment" });
   });
 
   it("9. should return expense report", async () => {
@@ -356,11 +511,61 @@ describe("ReportsService", () => {
     expect(res.summary.byCategory["Utilities"]).toBeDefined();
   });
 
-  it("10. should return GST summary", async () => {
-    const res = await service.getGstSummary({});
-    expect(res.summary.outputGst.totalTax).toBe(180);
+  it("10. GST: returns take their tax back, all documents are listed", async () => {
+    const day = (d: number) => new Date(2026, 9, d);
+    const list = (rows: any[]) => ({ findMany: async () => rows });
+    const db = {
+      sale: list([
+        {
+          id: 1n,
+          invoiceNumber: "S1",
+          saleDate: day(1),
+          subTotal: 1000,
+          taxTotal: 180,
+          grandTotal: 1180,
+          customer: { name: "Ravi", gstin: null },
+        },
+      ]),
+      saleReturn: list([
+        {
+          id: 1n,
+          returnNumber: "R1",
+          returnDate: day(3),
+          subTotal: null,
+          taxTotal: 18,
+          totalAmount: 118,
+          sale: { customer: { name: "Ravi", gstin: null } },
+        },
+      ]),
+      purchase: list([
+        {
+          id: 1n,
+          invoiceNumber: "P1",
+          purchaseDate: day(2),
+          subTotal: 800,
+          taxTotal: 144,
+          grandTotal: 944,
+          supplier: { name: "Mill", gstin: "19AAAAA0000A1Z5" },
+        },
+      ]),
+      purchaseReturn: list([]),
+    };
+    const service2 = new ReportsService(db as any);
+    const res = await service2.getGstSummary({});
+    expect(res.summary.outputGst).toMatchObject({
+      totalTax: 162,
+      taxableValue: 900,
+    });
     expect(res.summary.inputGst.totalTax).toBe(144);
-    expect(res.summary.netGstLiability).toBe(36); // 180 - 144
+    expect(res.summary.netGstLiability).toBe(18);
+    expect(res.data.map((d) => [d.type, d.invoiceNumber, d.totalTax])).toEqual([
+      ["SALE RETURN", "R1", -18],
+      ["PURCHASE", "P1", 144],
+      ["SALE", "S1", 180],
+    ]);
+    const found = await service2.getGstSummary({ search: "mill" } as any);
+    expect(found.pagination.totalRecords).toBe(1);
+    expect(found.summary.netGstLiability).toBe(18);
   });
 
   it("11. should return daily sales report", async () => {
@@ -386,5 +591,70 @@ describe("ReportsService", () => {
     expect(res.summary.lowStockCount).toBe(1);
     expect(res.data.length).toBe(1);
     expect(res.data[0].status).toBe("LOW_STOCK");
+  });
+
+  it("15. trial balance: debits equal credits with advances, returns and corrections", async () => {
+    const sum = (amount: number) => ({ _sum: { amount } });
+    const db: any = {
+      customer: {
+        findMany: async () => [{ id: 1, openingBalance: 50 }],
+      },
+      supplier: { findMany: async () => [] },
+      sale: {
+        groupBy: async () => [
+          { customerId: 1, _sum: { grandTotal: 1000 } },
+          { customerId: 2, _sum: { grandTotal: 300 } },
+          { customerId: null, _sum: { grandTotal: 80 } },
+        ],
+      },
+      purchase: {
+        groupBy: async () => [{ supplierId: 9, _sum: { grandTotal: 700 } }],
+      },
+      saleReturn: {
+        findMany: async () => [{ totalAmount: 100, sale: { customerId: 1 } }],
+      },
+      purchaseReturn: {
+        findMany: async () => [
+          { totalAmount: 40, purchase: { supplierId: 9 } },
+        ],
+      },
+      payment: {
+        groupBy: async () => [
+          {
+            type: "receive",
+            customerId: 1,
+            paymentMethod: "cash",
+            ...sum(600),
+          },
+          { type: "receive", customerId: 2, paymentMethod: "upi", ...sum(500) },
+          {
+            type: "receive",
+            customerId: null,
+            paymentMethod: "cash",
+            ...sum(80),
+          },
+          {
+            type: "pay",
+            customerId: 1,
+            paymentMethod: "adjustment",
+            ...sum(25),
+          },
+          { type: "pay", supplierId: 9, paymentMethod: "cash", ...sum(900) },
+        ],
+      },
+      expense: { aggregate: async () => sum(30) },
+      income: { aggregate: async () => sum(10) },
+      bankAccount: {
+        aggregate: async () => ({ _sum: { openingBalance: 1000 } }),
+      },
+    };
+    const res = await new ReportsService(db).getTrialBalance({});
+    const row = (code: string) => res.data.find((r) => r.accountCode === code)!;
+    expect(row("1001").debit).toBe(1260); // 1000 + 1180 - 900 + 10 - 30
+    expect(row("1002").debit).toBe(375); // 50 + 1000 - 100 - 600 + 25
+    expect(row("2002").credit).toBe(200); // 500 paid on 300
+    expect(row("1004").debit).toBe(240); // 900 paid on 700 - 40
+    expect(row("3001").credit).toBe(1075); // bank 1000 + customer 50 + correction 25
+    expect(res.summary.isBalanced).toBe(true);
   });
 });

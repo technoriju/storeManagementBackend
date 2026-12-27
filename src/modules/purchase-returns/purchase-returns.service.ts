@@ -23,7 +23,14 @@ import {
   resolveReturnLines,
 } from "../inventory/returns.helper";
 import { derivePaymentState } from "../../common/money/document-totals";
+import { lockParties } from "../payments/allocation.helper";
+import {
+  loadDocumentPayments,
+  payFromFreeCredit,
+  settleDocument,
+} from "../payments/settlement.helper";
 import { normalizePaymentMethod } from "../payments/payment-types";
+import { voidPayments } from "../payments/payment-void.helper";
 
 /**
  * Net cost per stock unit of each product on the original purchase:
@@ -51,7 +58,11 @@ function purchaseCostPerBase(lines: any[]): Map<string, number> {
 export class PurchaseReturnsService {
   constructor(private prisma: PrismaService) {}
 
-  private async refreshPurchaseDue(tx: any, purchaseId: bigint) {
+  /**
+   * Bring paid / due of the parent purchase in line with its active returns. Money the bill no longer
+   * needs becomes the supplier's credit (or pays an older bill), except what was refunded in cash.
+   */
+  private async refreshPurchaseDue(tx: any, purchaseId: bigint, refunded = 0) {
     const purchase = await tx.purchase.findUnique({
       where: { id: purchaseId },
     });
@@ -60,16 +71,28 @@ export class PurchaseReturnsService {
       where: { purchaseId, deletedAt: null },
       select: { totalAmount: true },
     });
-    const totalReturned = allReturns.reduce(
+    const returned = allReturns.reduce(
       (sum: number, r: any) => sum + Number(r.totalAmount || 0),
       0,
     );
-    const state = derivePaymentState(
-      Number(purchase.grandTotal || 0),
-      Number(purchase.paid || 0),
-      totalReturned,
-    );
-    await tx.purchase.update({ where: { id: purchaseId }, data: state });
+    const grandTotal = Number(purchase.grandTotal || 0);
+    const paid = await settleDocument(tx, "purchase", {
+      doc: purchase,
+      payments: await loadDocumentPayments(
+        tx,
+        "purchase",
+        purchase,
+        purchase.supplierId,
+      ),
+      partyId: purchase.supplierId ?? null,
+      billTotal: grandTotal - returned,
+      posted: isStockedStatus(purchase.status),
+      refunded,
+    });
+    await tx.purchase.update({
+      where: { id: purchaseId },
+      data: { paid, ...derivePaymentState(grandTotal, paid, returned) },
+    });
   }
 
   async create(createDto: CreatePurchaseReturnDto) {
@@ -126,6 +149,7 @@ export class PurchaseReturnsService {
     try {
       return await this.prisma.$transaction(
         async (tx) => {
+          await lockParties(tx, "purchase", [purchase.supplierId]);
           const originalItems = await tx.purchaseItem.findMany({
             where: { purchaseId: purchaseIdBigInt, deletedAt: null },
             include: { productUnit: true },
@@ -149,6 +173,7 @@ export class PurchaseReturnsService {
             previousReturnLines: previousReturnItems,
             items,
             totalAmount,
+            bill: purchase,
           });
 
           const purchaseReturn = await tx.purchaseReturn.create({
@@ -230,7 +255,7 @@ export class PurchaseReturnsService {
             });
           }
 
-          await this.refreshPurchaseDue(tx, purchaseIdBigInt);
+          await this.refreshPurchaseDue(tx, purchaseIdBigInt, refund);
 
           if (purchase.supplierId) {
             await recalculateSupplierBalance(tx, purchase.supplierId);
@@ -280,6 +305,7 @@ export class PurchaseReturnsService {
     const item = await this.findOne(id);
 
     return this.prisma.$transaction(async (tx) => {
+      await lockParties(tx, "purchase", [item.purchase?.supplierId]);
       // Claim the row first so two concurrent deletes cannot both reverse stock (audit RET-05)
       const claimed = await tx.purchaseReturn.updateMany({
         where: { id, deletedAt: null },
@@ -346,19 +372,25 @@ export class PurchaseReturnsService {
         }
       }
 
-      if (item.returnNumber && tx.payment?.updateMany) {
-        await tx.payment.updateMany({
-          where: {
-            referenceNumber: item.returnNumber,
-            supplierId: item.purchase?.supplierId ?? null,
-            type: "receive",
-            deletedAt: null,
-          },
-          data: { deletedAt: new Date() },
+      if (item.returnNumber) {
+        await voidPayments(tx, {
+          referenceNumber: item.returnNumber,
+          supplierId: item.purchase?.supplierId ?? null,
+          type: "receive",
         });
       }
 
       await this.refreshPurchaseDue(tx, item.purchaseId);
+      // The bill is owed in full again: credit the return had given is used on it first
+      if (item.purchase?.supplierId) {
+        await payFromFreeCredit(
+          tx,
+          "purchase",
+          item.purchase.supplierId,
+          item.purchaseId,
+          Number(item.totalAmount || 0),
+        );
+      }
 
       if (item.purchase?.supplierId) {
         await recalculateSupplierBalance(tx, item.purchase.supplierId);

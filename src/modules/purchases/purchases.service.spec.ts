@@ -20,6 +20,7 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       create: jest.fn(),
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       findFirst: jest.fn().mockResolvedValue(null),
+      findMany: jest.fn().mockResolvedValue([]),
     },
     purchaseReturn: {
       findMany: jest.fn().mockResolvedValue([]),

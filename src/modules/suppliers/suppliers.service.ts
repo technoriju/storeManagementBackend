@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Injectable,
   NotFoundException,
   ConflictException,
@@ -12,112 +13,37 @@ import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.se
 import { CreateSupplierDto } from "./dto/create-supplier.dto";
 import { UpdateSupplierDto } from "./dto/update-supplier.dto";
 
+/**
+ * Balance of a supplier = opening balance + bills - returns - payments.
+ *
+ * A bill's own previousDue / advancePayment only show what the balance was when it was printed.
+ * They are never read here: a correction of the balance is its own "adjustment" payment.
+ */
 export function calculateSupplierLedger(
   purchases: any[],
   payments: any[],
   openingBalance: any = 0,
 ): number {
+  let balance = Number(openingBalance || 0);
+
   // Only posted documents (Completed / Received) are owed - same rule as stock (audit SAL-08)
-  const validPurchases = (purchases || []).filter((d) =>
-    isStockedStatus(d.status),
-  );
-
-  // Sort purchases chronologically by date/createdAt/id
-  const sortedPurchases = [...validPurchases].sort((a, b) => {
-    const timeA = new Date(a.createdAt || a.purchaseDate || 0).getTime();
-    const timeB = new Date(b.createdAt || b.purchaseDate || 0).getTime();
-    if (timeA !== timeB) return timeA - timeB;
-    return Number(a.id || 0) - Number(b.id || 0);
-  });
-
-  // Sort payments chronologically by date/createdAt/id
-  const sortedPayments = [...(payments || [])].sort((a, b) => {
-    const timeA = new Date(a.createdAt || a.paymentDate || 0).getTime();
-    const timeB = new Date(b.createdAt || b.paymentDate || 0).getTime();
-    if (timeA !== timeB) return timeA - timeB;
-    return Number(a.id || 0) - Number(b.id || 0);
-  });
-
-  const adjustmentRefs = new Set(
-    sortedPayments
-      .filter(
-        (p) =>
-          p.paymentMethod?.toLowerCase() === "adjustment" ||
-          p.method?.toLowerCase() === "adjustment",
-      )
-      .map((p) => String(p.referenceNumber || p.reference || ""))
-      .filter(Boolean),
-  );
-
-  // Opening balance carried in from before the system (audit PAY-04)
-  let runningBalance = Number(openingBalance || 0);
-  let pIdx = 0;
-
-  for (const pur of sortedPurchases) {
-    const purTime = new Date(pur.createdAt || pur.purchaseDate || 0).getTime();
-
-    // Apply payments made before or at this purchase
-    while (pIdx < sortedPayments.length) {
-      const p = sortedPayments[pIdx];
-      const pTime = new Date(p.createdAt || p.paymentDate || 0).getTime();
-      if (pTime < purTime) {
-        const amt = Number(p.amount || 0);
-        const t = (p.type || "pay").toLowerCase();
-        if (t === "pay" || t === "paid" || t === "adjustment_debit") {
-          runningBalance -= amt;
-        } else if (
-          t === "receive" ||
-          t === "received" ||
-          t === "adjustment_credit"
-        ) {
-          runningBalance += amt;
-        }
-        pIdx++;
-      } else {
-        break;
-      }
-    }
-
-    // Check for manual balance adjustment on purchase if not already recorded in payments
-    const invNum = String(pur.invoiceNumber || "");
-    if (Boolean(pur.showPreviousBalance) && !adjustmentRefs.has(invNum)) {
-      const enteredPrev =
-        Number(pur.previousDue || 0) - Number(pur.advancePayment || 0);
-      const delta = enteredPrev - runningBalance;
-      if (Math.abs(delta) > 0.001) {
-        runningBalance += delta;
-      }
-    }
-
-    const gt = Number(pur.grandTotal || pur.total || 0);
-    let ret = 0;
-    if (pur.returns && Array.isArray(pur.returns)) {
-      ret = pur.returns.reduce(
-        (sum: number, r: any) => sum + Number(r.totalAmount || 0),
-        0,
-      );
-    }
-    runningBalance += gt - ret;
+  for (const d of (purchases || []).filter((x) => isStockedStatus(x.status))) {
+    const returned = (d.returns || []).reduce(
+      (sum: number, r: any) => sum + Number(r.totalAmount || 0),
+      0,
+    );
+    balance += Number(d.grandTotal || d.total || 0) - returned;
   }
 
-  // Apply remaining payments made after the last purchase
-  while (pIdx < sortedPayments.length) {
-    const p = sortedPayments[pIdx];
-    const amt = Number(p.amount || 0);
-    const t = (p.type || "pay").toLowerCase();
-    if (t === "pay" || t === "paid" || t === "adjustment_debit") {
-      runningBalance -= amt;
-    } else if (
-      t === "receive" ||
-      t === "received" ||
-      t === "adjustment_credit"
-    ) {
-      runningBalance += amt;
-    }
-    pIdx++;
+  for (const p of payments || []) {
+    const type = String(p.type || "pay").toLowerCase();
+    if (["pay", "paid", "adjustment_debit"].includes(type))
+      balance -= Number(p.amount || 0);
+    else if (["receive", "received", "adjustment_credit"].includes(type))
+      balance += Number(p.amount || 0);
   }
 
-  return Number(runningBalance.toFixed(2));
+  return Number(balance.toFixed(2));
 }
 
 export async function recalculateSupplierBalance(
@@ -148,12 +74,7 @@ export async function recalculateSupplierBalance(
           id: true,
           invoiceNumber: true,
           status: true,
-          due: true,
-          paid: true,
           grandTotal: true,
-          previousDue: true,
-          advancePayment: true,
-          showPreviousBalance: true,
           purchaseDate: true,
           createdAt: true,
           returns: {
@@ -294,6 +215,14 @@ export class SuppliersService {
 
     if (!item) {
       throw new NotFoundException(`Supplier with ID ${id} not found`);
+    }
+
+    // Deleting the supplier would make the open balance disappear from every list and report
+    const balance = Number(item.outstandingBalance || 0);
+    if (Math.abs(balance) >= 0.01) {
+      throw new BadRequestException(
+        `${item.name} has ${balance > 0 ? "a due" : "an advance"} of ₹${Math.abs(balance).toFixed(2)}. Settle it before deleting.`,
+      );
     }
 
     return this.prisma.supplier.update({

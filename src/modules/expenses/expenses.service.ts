@@ -18,6 +18,14 @@ export class ExpensesService {
   // ==========================================
 
   async create(createExpenseDto: CreateExpenseDto) {
+    const { clientRequestId } = createExpenseDto;
+    if (clientRequestId) {
+      const saved = await this.prisma.expense.findUnique({
+        where: { clientRequestId },
+      });
+      if (saved) return saved;
+    }
+
     let branchId = createExpenseDto.branchId;
     if (!branchId) {
       const defaultBranch = await this.prisma.branch.findFirst();
@@ -45,6 +53,7 @@ export class ExpensesService {
         userId,
         status: createExpenseDto.status || "ACTIVE",
         deviceId: createExpenseDto.deviceId || null,
+        clientRequestId: clientRequestId || null,
       },
       include: {
         branch: { select: { id: true, name: true } },

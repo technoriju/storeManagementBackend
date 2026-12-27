@@ -146,11 +146,7 @@ export class InventoryService {
       };
     });
 
-    if (query.status) {
-      const filterStatus = query.status.toUpperCase();
-      items = items.filter((item) => item.status === filterStatus);
-    }
-
+    // The cards count every product, also when only the low ones are listed
     const summary = {
       totalProducts: items.length,
       totalStockQuantity: Number(
@@ -164,6 +160,11 @@ export class InventoryService {
         .length,
       inStockCount: items.filter((item) => item.status === "IN_STOCK").length,
     };
+
+    if (query.status) {
+      const filterStatus = query.status.toUpperCase();
+      items = items.filter((item) => item.status === filterStatus);
+    }
 
     // Pagination
     let paginatedItems = items;
@@ -226,65 +227,101 @@ export class InventoryService {
       throw new BadRequestException("Quantity to add must be greater than 0");
     }
 
-    return await this.prisma.$transaction(async (tx) => {
-      const existingBalance = await tx.stockBalance.findFirst({
-        where: { productId, warehouseId },
+    // Same rule as adjustStock: a retried request with the same key is applied only once
+    const clientRequestId = dto.clientRequestId
+      ? String(dto.clientRequestId).trim()
+      : null;
+    const duplicateResult = async () => {
+      const prior = await this.prisma.stockTransaction.findUnique({
+        where: { clientRequestId: clientRequestId! },
       });
-      const prevQty = existingBalance ? Number(existingBalance.quantity) : 0;
-
-      // Average cost first (needs the quantity on hand before the stock-in)
-      if (dto.unitCost !== undefined && Number(dto.unitCost) > 0) {
-        await updateAverageCost(
-          tx,
-          productId,
-          qtyToAdd,
-          qtyToAdd * Number(dto.unitCost),
-        );
-      }
-
-      // Atomic increment - no read-modify-write (audit STK-02)
-      await applyStockDelta(tx, { productId, warehouseId, delta: qtyToAdd });
-
-      const refId = dto.reference || dto.reason || `STK-IN-${Date.now()}`;
-      const stockTx = await tx.stockTransaction.create({
-        data: {
-          productId,
-          warehouseId,
-          transactionType: "ADD_STOCK",
-          referenceId: refId,
-          userId: userId ?? null,
-          reason: dto.reason || null,
-          notes: dto.notes || null,
-          unitId: product.baseUnitId,
-          unitQuantity: qtyToAdd,
-          baseQuantity: qtyToAdd,
-          status: "ACTIVE",
-        },
-      });
-
-      await tx.product.update({
-        where: { id: productId },
-        data: {
-          ...(dto.unitCost !== undefined && Number(dto.unitCost) > 0
-            ? { purchasePrice: Number(dto.unitCost) }
-            : {}),
-          version: { increment: 1 },
-          updatedAt: new Date(),
-        },
-      });
-
+      if (!prior) return null;
       return {
         success: true,
-        productId: product.id.toString(),
+        duplicate: true,
+        productId: prior.productId.toString(),
         productName: product.name,
-        warehouseId,
-        previousStock: prevQty,
-        quantityAdded: qtyToAdd,
-        newStock: Number((prevQty + qtyToAdd).toFixed(4)),
-        transactionId: stockTx.id.toString(),
-        referenceId: refId,
+        warehouseId: prior.warehouseId,
+        previousStock: null as number | null,
+        quantityAdded: Number(prior.baseQuantity),
+        newStock: null as number | null,
+        transactionId: prior.id.toString(),
+        referenceId: prior.referenceId,
       };
-    });
+    };
+    if (clientRequestId) {
+      const dup = await duplicateResult();
+      if (dup) return dup;
+    }
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const existingBalance = await tx.stockBalance.findFirst({
+          where: { productId, warehouseId },
+        });
+        const prevQty = existingBalance ? Number(existingBalance.quantity) : 0;
+
+        // Average cost first (needs the quantity on hand before the stock-in)
+        if (dto.unitCost !== undefined && Number(dto.unitCost) > 0) {
+          await updateAverageCost(
+            tx,
+            productId,
+            qtyToAdd,
+            qtyToAdd * Number(dto.unitCost),
+          );
+        }
+
+        // Atomic increment - no read-modify-write (audit STK-02)
+        await applyStockDelta(tx, { productId, warehouseId, delta: qtyToAdd });
+
+        const refId = dto.reference || dto.reason || `STK-IN-${Date.now()}`;
+        const stockTx = await tx.stockTransaction.create({
+          data: {
+            productId,
+            warehouseId,
+            transactionType: "ADD_STOCK",
+            referenceId: refId,
+            clientRequestId,
+            userId: userId ?? null,
+            reason: dto.reason || null,
+            notes: dto.notes || null,
+            unitId: product.baseUnitId,
+            unitQuantity: qtyToAdd,
+            baseQuantity: qtyToAdd,
+            status: "ACTIVE",
+          },
+        });
+
+        await tx.product.update({
+          where: { id: productId },
+          data: {
+            ...(dto.unitCost !== undefined && Number(dto.unitCost) > 0
+              ? { purchasePrice: Number(dto.unitCost) }
+              : {}),
+            version: { increment: 1 },
+            updatedAt: new Date(),
+          },
+        });
+
+        return {
+          success: true,
+          productId: product.id.toString(),
+          productName: product.name,
+          warehouseId,
+          previousStock: prevQty,
+          quantityAdded: qtyToAdd,
+          newStock: Number((prevQty + qtyToAdd).toFixed(4)),
+          transactionId: stockTx.id.toString(),
+          referenceId: refId,
+        };
+      });
+    } catch (err: any) {
+      if (clientRequestId && err?.code === "P2002") {
+        const dup = await duplicateResult();
+        if (dup) return dup;
+      }
+      throw err;
+    }
   }
 
   async adjustStock(dto: AdjustStockDto, userId?: number | null) {

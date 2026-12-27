@@ -1,14 +1,19 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { calculateCustomerLedger } from "../customers/customers.service";
-import { POSTED_STATUS_VALUES } from "../inventory/stock-ledger.helper";
+import {
+  isStockedStatus,
+  POSTED_STATUS_VALUES,
+} from "../inventory/stock-ledger.helper";
+import { linkAmount } from "../payments/allocation.helper";
 
 /**
  * Read-only reconciliation (audit STK-05, PAY-02).
  * - Stock: every StockBalance must equal the sum of the signed baseQuantity of its stock
  *   transactions (every movement type stores a signed quantity).
  * - Receivables: Customer.outstandingBalance must equal the ledger recomputed from sales and
- *   payments, and the sum of posted invoice dues is reported next to it.
+ *   payments, and must also equal the posted invoice dues less the payments (or parts of them)
+ *   that are not applied to a posted invoice.
  * Nothing is written.
  */
 @Injectable()
@@ -85,6 +90,13 @@ export class IntegrityService {
             paymentDate: true,
             createdAt: true,
             paymentMethod: true,
+            salePayments: {
+              where: { deletedAt: null },
+              select: {
+                allocatedAmount: true,
+                sale: { select: { status: true, deletedAt: true } },
+              },
+            },
           },
         },
         sales: {
@@ -95,9 +107,6 @@ export class IntegrityService {
             status: true,
             due: true,
             grandTotal: true,
-            previousDue: true,
-            advancePayment: true,
-            showPreviousBalance: true,
             saleDate: true,
             createdAt: true,
             returns: {
@@ -119,9 +128,19 @@ export class IntegrityService {
       const invoiceDues = Number(
         c.sales.reduce((s, x) => s + Number(x.due || 0), 0).toFixed(2),
       );
+      const applied = c.payments
+        .flatMap((p) => p.salePayments.map((l) => ({ p, l })))
+        .filter(({ l }) => !l.sale.deletedAt && isStockedStatus(l.sale.status))
+        .reduce((s, { p, l }) => s + linkAmount(l, p), 0);
+      // Advances (minus) and refunds / corrections (plus) that belong to no invoice
+      const notOnInvoices = Number(
+        (
+          calculateCustomerLedger([], c.payments, c.openingBalance) + applied
+        ).toFixed(2),
+      );
       if (
         Math.abs(ledger - stored) > 0.009 ||
-        Math.abs(ledger - invoiceDues) > 0.009
+        Math.abs(ledger - (invoiceDues + notOnInvoices)) > 0.009
       ) {
         issues.push({
           customerId: c.id,
@@ -129,6 +148,7 @@ export class IntegrityService {
           storedBalance: stored,
           ledgerBalance: ledger,
           sumOfInvoiceDues: invoiceDues,
+          notOnInvoices,
         });
       }
     }

@@ -121,6 +121,27 @@ export class ProductsService {
     };
   }
 
+  /** GST % typed on a product -> its tax rate row. undefined = not sent, null = no tax. */
+  private async resolveTaxRateId(dto: any): Promise<number | null | undefined> {
+    if (dto.taxRateId) return Number(dto.taxRateId);
+    if (dto.gst === undefined || dto.gst === null) return undefined;
+    const gst = Math.round(Number(dto.gst || 0) * 100) / 100;
+    if (!(gst > 0)) return null;
+    const existing = await this.prisma.taxRate.findFirst({
+      where: { igstRate: gst, deletedAt: null },
+    });
+    if (existing) return existing.id;
+    const created = await this.prisma.taxRate.create({
+      data: {
+        name: `GST ${gst}%`,
+        cgstRate: gst / 2,
+        sgstRate: gst / 2,
+        igstRate: gst,
+      },
+    });
+    return created.id;
+  }
+
   private mapMobileDtoToPrisma(dto: any, isUpdate = false) {
     const data = { ...dto };
 
@@ -375,6 +396,7 @@ export class ProductsService {
         ? Number(rawStock)
         : 0;
     const data = this.mapMobileDtoToPrisma(dtoWithRelations, false);
+    data.taxRateId = await this.resolveTaxRateId(createProductsDto);
     if (data.subUnitId) {
       const validSub = await this.prisma.subUnit.findFirst({
         where: { id: Number(data.subUnitId), deletedAt: null },
@@ -1000,6 +1022,7 @@ export class ProductsService {
           category: true,
           subCategory: true,
           brand: true,
+          taxRate: true,
           productUnits: { include: { unit: true } },
           stockBalances: true,
         },
@@ -1027,6 +1050,7 @@ export class ProductsService {
             ? Number(p.retailPrice)
             : 0,
         stockQuantity,
+        gst: Number(p.taxRate?.igstRate || 0),
         unitName: p.baseUnit?.name ?? null,
         baseUnitName: p.baseUnit?.name ?? null,
         brandName: p.brand?.name ?? null,
@@ -1063,6 +1087,7 @@ export class ProductsService {
         category: true,
         subCategory: true,
         brand: true,
+        taxRate: true,
         productUnits: { include: { unit: true } },
         stockBalances: true,
       },
@@ -1090,6 +1115,7 @@ export class ProductsService {
           ? Number(item.retailPrice)
           : 0,
       stockQuantity,
+      gst: Number(item.taxRate?.igstRate || 0),
       unitName: item.baseUnit?.name ?? null,
       baseUnitName: item.baseUnit?.name ?? null,
       brandName: item.brand?.name ?? null,
@@ -1104,6 +1130,7 @@ export class ProductsService {
       updateProductsDto,
       true,
     ) as Prisma.ProductUncheckedUpdateInput;
+    data.taxRateId = await this.resolveTaxRateId(updateProductsDto);
     if (data.subUnitId) {
       const validSub = await this.prisma.subUnit.findFirst({
         where: { id: Number(data.subUnitId), deletedAt: null },

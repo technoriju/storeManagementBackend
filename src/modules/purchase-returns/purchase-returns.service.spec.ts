@@ -17,6 +17,11 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
     purchase: {
       findUnique: jest.fn(),
       update: jest.fn(),
+      aggregate: jest.fn().mockResolvedValue({ _sum: { due: 0 } }),
+    },
+    purchasePayment: {
+      findMany: jest.fn().mockResolvedValue([]),
+      update: jest.fn(),
     },
     purchaseReturn: {
       create: jest.fn(),
@@ -98,6 +103,9 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
 
       mockPrisma.purchase.findFirst.mockResolvedValue(parentPurchase);
       mockTx.purchase.findUnique.mockResolvedValue(parentPurchase);
+      mockTx.purchasePayment.findMany.mockResolvedValueOnce([
+        { id: 1n, paymentId: 9n, allocatedAmount: 200, payment: { id: 9n } },
+      ]);
 
       mockTx.product.findUnique.mockResolvedValue({
         id: 10n,
@@ -186,6 +194,7 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       expect(mockTx.purchase.update).toHaveBeenCalledWith({
         where: { id: purchaseId },
         data: {
+          paid: 200,
           due: 500,
           paymentStatus: "Partial",
         },
@@ -258,6 +267,9 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
 
       // After return removal: no active returns remaining
       mockTx.purchaseReturn.findMany.mockResolvedValue([]);
+      mockTx.purchasePayment.findMany.mockResolvedValueOnce([
+        { id: 1n, paymentId: 9n, allocatedAmount: 200, payment: { id: 9n } },
+      ]);
       mockTx.purchase.findUnique.mockResolvedValue(existingReturn.purchase);
 
       // Supplier ledger mock without active returns
@@ -315,6 +327,7 @@ describe("PurchaseReturnsService - Stock and Supplier Balance", () => {
       expect(mockTx.purchase.update).toHaveBeenCalledWith({
         where: { id: purchaseId },
         data: {
+          paid: 200,
           due: 800,
           paymentStatus: "Partial",
         },

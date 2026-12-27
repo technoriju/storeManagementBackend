@@ -1,6 +1,7 @@
 import { Test, TestingModule } from "@nestjs/testing";
 import { DashboardService } from "./dashboard.service";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
+import { ReportsService } from "../reports/reports.service";
 
 describe("DashboardService", () => {
   let service: DashboardService;
@@ -21,9 +22,6 @@ describe("DashboardService", () => {
     },
     expense: {
       aggregate: jest.fn().mockResolvedValue({ _sum: { amount: 0 } }),
-    },
-    saleItem: {
-      findMany: jest.fn().mockResolvedValue([]),
     },
     saleReturn: {
       aggregate: jest.fn().mockResolvedValue({ _sum: { totalAmount: 0 } }),
@@ -48,11 +46,21 @@ describe("DashboardService", () => {
     },
   };
 
+  const profit = {
+    costOfGoodsSold: 0,
+    grossProfit: 0,
+    grossProfitMargin: 0,
+  };
+  const mockReports = {
+    getProfitReport: jest.fn().mockResolvedValue({ summary: profit }),
+  };
+
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         DashboardService,
         { provide: PrismaService, useValue: mockPrisma },
+        { provide: ReportsService, useValue: mockReports },
       ],
     }).compile();
 
@@ -86,35 +94,51 @@ describe("DashboardService", () => {
     expect(firstCall).toEqual(secondCall);
   });
 
-  it("should calculate profit by comparing sales with purchase price", async () => {
+  it("should show the profit of the profit report, less today's expenses", async () => {
     service.clearCache();
-    (mockPrisma.sale.aggregate as jest.Mock).mockResolvedValueOnce({
-      _sum: { grandTotal: 1000 },
-      _count: { id: 2 },
+    mockReports.getProfitReport.mockResolvedValueOnce({
+      summary: {
+        costOfGoodsSold: 600,
+        grossProfit: 400,
+        grossProfitMargin: 40,
+      },
     });
-    (mockPrisma.saleItem.findMany as jest.Mock).mockResolvedValueOnce([
-      {
-        quantity: 5,
-        unitPrice: 100,
-        total: 500,
-        product: { purchasePrice: 60, prices: [], purchaseItems: [] },
-      },
-      {
-        quantity: 2,
-        unitPrice: 250,
-        total: 500,
-        product: {
-          purchasePrice: null,
-          prices: [{ priceType: "PURCHASE", price: 150 }],
-        },
-      },
-    ]);
+    mockPrisma.expense.aggregate.mockResolvedValueOnce({
+      _sum: { amount: 150 },
+    });
 
-    const metrics = await service.getMetrics();
-    expect(metrics.todaySales).toBe(1000);
+    const metrics = await service.getMetrics(undefined, "2026-10-15");
+    expect(mockReports.getProfitReport).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        startDate: "2026-10-15",
+        endDate: "2026-10-15",
+      }),
+    );
     expect(metrics.todayCogs).toBe(600);
     expect(metrics.profit).toBe(400);
+    expect(metrics.netProfit).toBe(250);
     expect(metrics.profitMargin).toBe(40);
+  });
+
+  it("should put today's bills in the hourly and weekly charts", async () => {
+    service.clearCache();
+    mockPrisma.sale.findMany.mockImplementation(async ({ where }: any) =>
+      where.saleDate
+        ? [
+            { saleDate: new Date(2026, 9, 15, 14, 30), grandTotal: 500 },
+            { saleDate: new Date(2026, 9, 14, 14, 30), grandTotal: 90 },
+          ]
+        : [],
+    );
+    const metrics = await service.getMetrics(undefined, "2026-10-15");
+    mockPrisma.sale.findMany.mockResolvedValue([]);
+    expect(metrics.hourlySalesData.map((h) => h.sales)).toEqual([
+      0, 0, 0, 500, 0, 0, 0,
+    ]);
+    expect(metrics.weeklySalesData.map((d) => d.sales)).toEqual([
+      0, 0, 0, 0, 0, 90, 500,
+    ]);
+    expect(metrics.weeklySalesData[6].label).toBe("Thu");
   });
 
   it("should filter metrics by specific date when date argument is provided", async () => {
@@ -124,12 +148,8 @@ describe("DashboardService", () => {
     expect(mockPrisma.sale.aggregate).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
-          OR: expect.arrayContaining([
-            expect.objectContaining({
-              saleDate: expect.any(Object),
-            }),
-          ]),
-          status: { not: "CANCELLED" },
+          saleDate: expect.any(Object),
+          status: { in: expect.arrayContaining(["Completed"]) },
         }),
       }),
     );
@@ -150,8 +170,5 @@ describe("DashboardService", () => {
     for (const [args] of calls) {
       expect(args.where.deletedAt).toBeNull();
     }
-    const [[cogsArgs]] = (mockPrisma.saleItem.findMany as jest.Mock).mock.calls;
-    expect(cogsArgs.where.deletedAt).toBeNull();
-    expect(cogsArgs.where.sale.deletedAt).toBeNull();
   });
 });

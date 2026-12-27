@@ -449,6 +449,7 @@ export class ReportsController {
       case "gst-summary": {
         title = "GST_Summary";
         columns = [
+          { header: "Type", key: "type", width: 18 },
           { header: "Invoice #", key: "invoiceNumber", width: 18 },
           { header: "Date", key: "date", width: 22 },
           { header: "Party Name", key: "partyName", width: 25 },

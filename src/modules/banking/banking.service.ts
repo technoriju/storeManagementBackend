@@ -155,6 +155,13 @@ export class BankingService {
   }
 
   async createTransfer(dto: CreateMoneyTransferDto) {
+    if (dto.clientRequestId) {
+      const saved = await this.prisma.moneyTransfer.findUnique({
+        where: { clientRequestId: dto.clientRequestId },
+      });
+      if (saved) return saved;
+    }
+
     if (dto.fromAccountId === dto.toAccountId) {
       throw new BadRequestException(
         "From Account and To Account cannot be the same",
@@ -202,6 +209,7 @@ export class BankingService {
           reference: dto.reference || null,
           description: dto.description || null,
           deviceId: dto.deviceId || null,
+          clientRequestId: dto.clientRequestId || null,
         },
         include: {
           fromAccount: {

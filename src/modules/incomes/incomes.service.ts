@@ -18,6 +18,14 @@ export class IncomesService {
   // ==========================================
 
   async create(createIncomeDto: CreateIncomeDto) {
+    const { clientRequestId } = createIncomeDto;
+    if (clientRequestId) {
+      const saved = await this.prisma.income.findUnique({
+        where: { clientRequestId },
+      });
+      if (saved) return saved;
+    }
+
     let branchId = createIncomeDto.branchId;
     if (!branchId) {
       const defaultBranch = await this.prisma.branch.findFirst();
@@ -45,6 +53,7 @@ export class IncomesService {
         userId,
         status: createIncomeDto.status || "ACTIVE",
         deviceId: createIncomeDto.deviceId || null,
+        clientRequestId: clientRequestId || null,
       },
       include: {
         branch: { select: { id: true, name: true } },

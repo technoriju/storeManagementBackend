@@ -839,6 +839,8 @@ model Expense {
   deletedAt DateTime?
   version   Int       @default(1)
   deviceId  String?
+  /// Idempotency key: a create sent again after a lost answer returns the saved record
+  clientRequestId String? @unique
 
   branch Branch @relation(fields: [branchId], references: [id])
   user   User   @relation(fields: [userId], references: [id])
@@ -872,6 +874,8 @@ model Income {
   deletedAt DateTime?
   version   Int       @default(1)
   deviceId  String?
+  /// Idempotency key: a create sent again after a lost answer returns the saved record
+  clientRequestId String? @unique
 
   branch Branch? @relation(fields: [branchId], references: [id])
   user   User?   @relation(fields: [userId], references: [id])
@@ -924,6 +928,8 @@ model MoneyTransfer {
   deletedAt      DateTime?
   version        Int       @default(1)
   deviceId       String?
+  /// Idempotency key: a create sent again after a lost answer returns the saved record
+  clientRequestId String? @unique
 
   fromAccount    BankAccount @relation("TransferFromAccount", fields: [fromAccountId], references: [id])
   toAccount      BankAccount @relation("TransferToAccount", fields: [toAccountId], references: [id])

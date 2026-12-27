@@ -19,6 +19,7 @@ describe("SaleReturnsService - stock integrity", () => {
       findMany: jest.fn().mockResolvedValue([]),
     },
     sale: { findUnique: jest.fn(), update: jest.fn() },
+    salePayment: { findMany: jest.fn().mockResolvedValue([]) },
     product: { findUnique: jest.fn(), update: jest.fn() },
     productUnit: {
       findUnique: jest.fn(),
@@ -71,6 +72,7 @@ describe("SaleReturnsService - stock integrity", () => {
       warehouseId: 3,
       customerId: null,
       status: "COMPLETED",
+      grandTotal: 200,
       ...extra,
     });
     tx.saleItem.findMany.mockResolvedValue([
@@ -127,6 +129,30 @@ describe("SaleReturnsService - stock integrity", () => {
     arrangeSale({ status: "Cancelled" });
     await expect(service.create(dto(1))).rejects.toBeInstanceOf(
       BadRequestException,
+    );
+  });
+
+  it("a full return of a discounted bill cannot credit more than the bill", async () => {
+    // 2 boxes at 100 = 200, bill discount 50: the bill was 150
+    arrangeSale({ grandTotal: 150 });
+    const full = (total: number) => ({
+      ...dto(2, { unitType: "base", total }),
+      totalAmount: total,
+    });
+    await expect(service.create(full(200))).rejects.toThrow(
+      /what is left of the bill \(150\.00\)/,
+    );
+    await expect(service.create(full(150))).resolves.toBeDefined();
+  });
+
+  it("counts earlier returns against the bill total", async () => {
+    arrangeSale({ grandTotal: 150 });
+    tx.saleReturnItem.findMany.mockResolvedValue([
+      { productId: 10n, productUnitId: 2n, quantity: 1, total: 75 },
+    ]);
+    tx.productUnit.findMany.mockResolvedValue([boxPu]);
+    await expect(service.create(dto(1, { unitType: "base" }))).rejects.toThrow(
+      /what is left of the bill \(75\.00\)/,
     );
   });
 
