@@ -427,6 +427,22 @@ export class SalesService {
     payments: { where: { deletedAt: null }, include: { payment: true } },
   };
 
+  /** Adds `biller`, the name of the user who made the bill. It is kept in the audit log. */
+  private async attachBiller(sales: any[]) {
+    if (sales.length === 0 || !this.prisma.auditLog?.findMany) return;
+    const rows =
+      (await this.prisma.auditLog.findMany({
+        where: {
+          entityType: "Sale",
+          action: "create",
+          entityId: { in: sales.map((s) => String(s.id)) },
+        },
+        select: { entityId: true, user: { select: { fullName: true } } },
+      })) || [];
+    const names = new Map(rows.map((r) => [r.entityId, r.user?.fullName]));
+    for (const s of sales) s.biller = names.get(String(s.id)) ?? null;
+  }
+
   private formatSale(sale: any) {
     if (!sale) return sale;
     if (!sale.items || !Array.isArray(sale.items)) return sale;
@@ -573,6 +589,7 @@ export class SalesService {
     ]);
 
     await attachCashReceived(this.prisma, "sale", sales);
+    await this.attachBiller(sales);
     const mapped = sales.map((sale) => this.formatSale(sale));
 
     if (hasPagination) {
@@ -612,6 +629,7 @@ export class SalesService {
       throw new NotFoundException("Sale not found");
     }
     await attachCashReceived(this.prisma, "sale", [item]);
+    await this.attachBiller([item]);
     return this.formatSale(item);
   }
 

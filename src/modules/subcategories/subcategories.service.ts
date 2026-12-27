@@ -67,7 +67,16 @@ export class SubCategoriesService {
   }
 
   async remove(id: any) {
-    await this.findOne(id);
+    const item = await this.findOne(id);
+    // Like a unit: its products would lose their sub category
+    const inUse = await this.prisma.product.count({
+      where: { subCategoryId: id, deletedAt: null },
+    });
+    if (inUse > 0) {
+      throw new ConflictException(
+        `Sub category "${item.name}" is used by ${inUse} product(s). Change their sub category first.`,
+      );
+    }
     return this.prisma.subCategory.update({
       where: { id },
       data: { deletedAt: new Date() },

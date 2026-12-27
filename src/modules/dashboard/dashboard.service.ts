@@ -101,6 +101,7 @@ export class DashboardService {
         totalSuppliers,
         totalProducts,
         customersOutstandingAgg,
+        walkInDueAgg,
         recentSalesRaw,
         weeklySalesRaw,
         weeklyPurchasesRaw,
@@ -241,6 +242,18 @@ export class DashboardService {
             _sum: { outstandingBalance: true },
           })
           .catch(() => ({ _sum: { outstandingBalance: 0 } })),
+
+        // 12b. Unpaid bills without a customer are in nobody's balance
+        this.prisma.sale
+          .aggregate({
+            where: {
+              customerId: null,
+              status: { in: POSTED_STATUS_VALUES },
+              deletedAt: null,
+            },
+            _sum: { due: true },
+          })
+          .catch(() => ({ _sum: { due: 0 } })),
 
         // 13. Recent 5 sales
         this.prisma.sale
@@ -547,7 +560,9 @@ export class DashboardService {
         currentStockValue: Math.round(currentStockValue * 100) / 100,
         outstanding:
           Math.round(
-            Number(customersOutstandingAgg._sum?.outstandingBalance || 0) * 100,
+            (Number(customersOutstandingAgg._sum?.outstandingBalance || 0) +
+              Number(walkInDueAgg._sum?.due || 0)) *
+              100,
           ) / 100,
         profit,
         netProfit,

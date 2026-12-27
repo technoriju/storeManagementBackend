@@ -81,6 +81,7 @@ describe("DashboardService", () => {
     expect(metrics.totalCustomers).toBe(10);
     expect(metrics.totalSuppliers).toBe(2);
     expect(metrics.totalProducts).toBe(993);
+    // No unpaid bill without a customer in this mock (_sum.due is not set)
     expect(metrics.outstanding).toBe(7833.59);
     expect(Array.isArray(metrics.weeklySalesData)).toBe(true);
     expect(Array.isArray(metrics.monthlySalesData)).toBe(true);
@@ -156,6 +157,15 @@ describe("DashboardService", () => {
     );
   });
 
+  it("counts the dues of bills without a customer as outstanding", async () => {
+    service.clearCache();
+    mockPrisma.sale.aggregate.mockImplementation(async ({ where }: any) => ({
+      _sum: { grandTotal: 100, due: where.customerId === null ? 250.5 : 9999 },
+      _count: { id: 1 },
+    }));
+    expect((await service.getMetrics()).outstanding).toBe(8084.09);
+  });
+
   it("should exclude soft-deleted sales and purchases from every sale/purchase query", async () => {
     service.clearCache();
     jest.clearAllMocks();
@@ -167,7 +177,7 @@ describe("DashboardService", () => {
       ...(mockPrisma.purchase.aggregate as jest.Mock).mock.calls,
       ...(mockPrisma.purchase.findMany as jest.Mock).mock.calls,
     ];
-    expect(calls.length).toBe(10);
+    expect(calls.length).toBe(11);
     for (const [args] of calls) {
       expect(args.where.deletedAt).toBeNull();
     }
