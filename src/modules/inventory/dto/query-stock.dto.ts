@@ -26,7 +26,8 @@ export class QueryStockDto {
   warehouseId?: number;
 
   @ApiPropertyOptional({
-    description: "Filter by status: IN_STOCK, LOW_STOCK, OUT_OF_STOCK",
+    description:
+      "Filter by status: IN_STOCK, LOW_STOCK, OUT_OF_STOCK, BELOW_ZERO",
   })
   @IsOptional()
   @IsString()

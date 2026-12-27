@@ -43,6 +43,7 @@ describe("DashboardService", () => {
     },
     stockBalance: {
       findMany: jest.fn().mockResolvedValue([]),
+      groupBy: jest.fn().mockResolvedValue([]),
     },
   };
 

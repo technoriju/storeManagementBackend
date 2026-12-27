@@ -1,5 +1,6 @@
 import {
   Injectable,
+  ConflictException,
   NotFoundException,
   BadRequestException,
 } from "@nestjs/common";
@@ -7,6 +8,12 @@ import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.se
 import { CreateBankAccountDto } from "./dto/create-bank-account.dto";
 import { UpdateBankAccountDto } from "./dto/update-bank-account.dto";
 import { CreateMoneyTransferDto } from "./dto/create-money-transfer.dto";
+import { normalizePaymentType } from "../payments/payment-types";
+import { readJsonSetting } from "../../common/gst";
+import {
+  moveAccount,
+  PAYMENT_ACCOUNTS_KEY,
+} from "../payments/payment-account.helper";
 
 @Injectable()
 export class BankingService {
@@ -99,7 +106,13 @@ export class BankingService {
     if (dto.openingBalance !== undefined) {
       const diff = Number(dto.openingBalance) - Number(account.openingBalance);
       updateData.openingBalance = Number(dto.openingBalance);
-      updateData.currentBalance = { increment: diff };
+      // Once the real balance was typed in, the opening balance is part of it
+      if (!account.linkStartAt) updateData.currentBalance = { increment: diff };
+    }
+    if (dto.realBalance !== undefined) {
+      updateData.linkStartAt = new Date();
+      updateData.linkStartBalance = Number(dto.realBalance);
+      updateData.currentBalance = Number(dto.realBalance);
     }
 
     return this.prisma.bankAccount.update({
@@ -110,6 +123,11 @@ export class BankingService {
 
   async removeAccount(id: number) {
     await this.findOneAccount(id);
+    const map = await readJsonSetting(this.prisma, PAYMENT_ACCOUNTS_KEY);
+    if (map && Object.values(map).some((v) => Number(v) === id))
+      throw new ConflictException(
+        "This account is used for new payments (Settings > Payment Accounts). Choose another account there first.",
+      );
     return this.prisma.bankAccount.update({
       where: { id },
       data: {
@@ -181,14 +199,18 @@ export class BankingService {
       : new Date();
 
     return this.prisma.$transaction(async (tx) => {
-      // 1. Deduct from source
-      await tx.bankAccount.update({
-        where: { id: fromAcc.id },
+      // 1. Deduct from source, only while it holds the money
+      const taken = await tx.bankAccount.updateMany({
+        where: { id: fromAcc.id, currentBalance: { gte: amount } },
         data: {
           currentBalance: { decrement: amount },
           version: { increment: 1 },
         },
       });
+      if (taken.count !== 1)
+        throw new BadRequestException(
+          `${fromAcc.accountName} holds only ${Number(fromAcc.currentBalance).toFixed(2)}. A transfer cannot be larger than the balance.`,
+        );
 
       // 2. Add to destination
       await tx.bankAccount.update({
@@ -235,31 +257,23 @@ export class BankingService {
     const amount = Number(transfer.amount);
 
     return this.prisma.$transaction(async (tx) => {
-      // Reverse balances
-      await tx.bankAccount.update({
-        where: { id: transfer.fromAccountId },
-        data: {
-          currentBalance: { increment: amount },
-          version: { increment: 1 },
-        },
-      });
-
-      await tx.bankAccount.update({
-        where: { id: transfer.toAccountId },
-        data: {
-          currentBalance: { decrement: amount },
-          version: { increment: 1 },
-        },
-      });
-
-      return tx.moneyTransfer.update({
-        where: { id: transferId },
+      // Claim the row so a double delete cannot reverse the balances twice
+      const claimed = await tx.moneyTransfer.updateMany({
+        where: { id: transferId, deletedAt: null },
         data: {
           deletedAt: new Date(),
           status: "CANCELLED",
           version: { increment: 1 },
         },
       });
+      if (claimed.count !== 1)
+        throw new NotFoundException(`Transfer ${id} not found`);
+
+      // Reverse balances
+      await moveAccount(tx, transfer.fromAccountId, amount, transfer.createdAt);
+      await moveAccount(tx, transfer.toAccountId, -amount, transfer.createdAt);
+
+      return { ...transfer, deletedAt: new Date(), status: "CANCELLED" };
     });
   }
 
@@ -270,25 +284,43 @@ export class BankingService {
   async getAccountStatement(accountId: number, query?: any) {
     const account = await this.findOneAccount(accountId);
 
-    const transfersIn = await this.prisma.moneyTransfer.findMany({
-      where: { toAccountId: accountId, deletedAt: null },
-      include: { fromAccount: { select: { accountName: true } } },
-    });
-
-    const transfersOut = await this.prisma.moneyTransfer.findMany({
-      where: { fromAccountId: accountId, deletedAt: null },
-      include: { toAccount: { select: { accountName: true } } },
-    });
+    // After the owner typed in the real balance the statement starts there
+    const since = account.linkStartAt
+      ? { createdAt: { gt: account.linkStartAt } }
+      : {};
+    const own = { bankAccountId: accountId, deletedAt: null, ...since };
+    const [transfersIn, transfersOut, payments, expenses, incomes] =
+      await Promise.all([
+        this.prisma.moneyTransfer.findMany({
+          where: { toAccountId: accountId, deletedAt: null, ...since },
+          include: { fromAccount: { select: { accountName: true } } },
+        }),
+        this.prisma.moneyTransfer.findMany({
+          where: { fromAccountId: accountId, deletedAt: null, ...since },
+          include: { toAccount: { select: { accountName: true } } },
+        }),
+        this.prisma.payment.findMany({
+          where: own,
+          include: {
+            customer: { select: { name: true } },
+            supplier: { select: { name: true } },
+          },
+        }),
+        this.prisma.expense.findMany({ where: own }),
+        this.prisma.income.findMany({ where: own }),
+      ]);
 
     const rows: any[] = [];
+    const note = (text?: string | null) => (text ? " - " + text : "");
 
     for (const t of transfersIn) {
       rows.push({
         id: `tin-${t.id}`,
         date: t.transferDate,
+        createdAt: t.createdAt,
         type: "TRANSFER_IN",
         reference: t.reference || `TRF-${t.id}`,
-        description: `Transfer from ${t.fromAccount.accountName}${t.description ? " - " + t.description : ""}`,
+        description: `Transfer from ${t.fromAccount.accountName}${note(t.description)}`,
         debit: 0,
         credit: Number(t.amount),
       });
@@ -298,20 +330,66 @@ export class BankingService {
       rows.push({
         id: `tout-${t.id}`,
         date: t.transferDate,
+        createdAt: t.createdAt,
         type: "TRANSFER_OUT",
         reference: t.reference || `TRF-${t.id}`,
-        description: `Transfer to ${t.toAccount.accountName}${t.description ? " - " + t.description : ""}`,
+        description: `Transfer to ${t.toAccount.accountName}${note(t.description)}`,
         debit: Number(t.amount),
         credit: 0,
       });
     }
 
-    // Sort chronologically
+    for (const p of payments) {
+      const received = normalizePaymentType(p.type) === "receive";
+      const party = p.customer?.name || p.supplier?.name || "Walk-in customer";
+      rows.push({
+        id: `pay-${p.id}`,
+        date: p.paymentDate,
+        createdAt: p.createdAt,
+        type: received ? "RECEIPT" : "PAYMENT",
+        reference: p.referenceNumber || `PAY-${p.id}`,
+        description: `${received ? "Received from" : "Paid to"} ${party} (${p.paymentMethod})`,
+        debit: received ? 0 : Number(p.amount),
+        credit: received ? Number(p.amount) : 0,
+      });
+    }
+
+    for (const e of expenses) {
+      rows.push({
+        id: `exp-${e.id}`,
+        date: e.expenseDate,
+        createdAt: e.createdAt,
+        type: "EXPENSE",
+        reference: e.reference || `EXP-${e.id}`,
+        description: `Expense: ${e.category}${note(e.description)}`,
+        debit: Number(e.amount),
+        credit: 0,
+      });
+    }
+
+    for (const n of incomes) {
+      rows.push({
+        id: `inc-${n.id}`,
+        date: n.incomeDate,
+        createdAt: n.createdAt,
+        type: "INCOME",
+        reference: n.reference || `INC-${n.id}`,
+        description: `Income: ${n.category}${note(n.description)}`,
+        debit: 0,
+        credit: Number(n.amount),
+      });
+    }
+
+    // Sort chronologically; entries of one moment in the order they were made
+    const at = (d: any) => new Date(d).getTime();
     rows.sort(
-      (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
+      (a, b) => at(a.date) - at(b.date) || at(a.createdAt) - at(b.createdAt),
     );
 
-    let runningBalance = Number(account.openingBalance);
+    const openingBalance = Number(
+      account.linkStartAt ? account.linkStartBalance : account.openingBalance,
+    );
+    let runningBalance = openingBalance;
     let totalDebit = 0;
     let totalCredit = 0;
 
@@ -332,13 +410,14 @@ export class BankingService {
         accountType: account.accountType,
         bankName: account.bankName,
         accountNumber: account.accountNumber,
-        openingBalance: Number(account.openingBalance),
+        openingBalance,
+        openingDate: account.linkStartAt,
         currentBalance: Number(account.currentBalance),
       },
       summary: {
-        openingBalance: Number(account.openingBalance),
-        totalDebit,
-        totalCredit,
+        openingBalance,
+        totalDebit: Number(totalDebit.toFixed(2)),
+        totalCredit: Number(totalCredit.toFixed(2)),
         closingBalance: Number(account.currentBalance),
       },
       entries: statementEntries,

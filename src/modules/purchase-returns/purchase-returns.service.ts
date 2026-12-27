@@ -30,6 +30,10 @@ import {
   payFromFreeCredit,
   settleDocument,
 } from "../payments/settlement.helper";
+import {
+  accountForMethod,
+  moveAccount,
+} from "../payments/payment-account.helper";
 import { normalizePaymentMethod } from "../payments/payment-types";
 import { voidPayments } from "../payments/payment-void.helper";
 
@@ -243,8 +247,11 @@ export class PurchaseReturnsService {
 
           // Cash received back from the supplier (audit RET-04)
           if (refund > 0) {
+            const bankAccountId = await accountForMethod(tx, refundMethod);
+            await moveAccount(tx, bankAccountId, refund);
             await tx.payment.create({
               data: {
+                bankAccountId,
                 paymentDate: new Date(),
                 amount: refund,
                 paymentMethod: normalizePaymentMethod(refundMethod),

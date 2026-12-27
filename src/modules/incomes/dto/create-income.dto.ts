@@ -33,6 +33,11 @@ export class CreateIncomeDto {
   @IsOptional()
   reference?: string;
 
+  @ApiPropertyOptional({ description: "Payment method (default Cash)" })
+  @IsString()
+  @IsOptional()
+  paymentMethod?: string;
+
   @ApiPropertyOptional({ description: "Branch ID" })
   @IsNumber()
   @IsOptional()

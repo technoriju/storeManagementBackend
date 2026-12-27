@@ -114,6 +114,14 @@ async function warnIfNegative(
   }
 }
 
+/** The warehouse used when nothing names one: marked as default, else the oldest active one. */
+export function findDefaultWarehouse(tx: any): Promise<any> {
+  return tx.warehouse.findFirst({
+    where: { deletedAt: null },
+    orderBy: [{ isDefault: "desc" }, { id: "asc" }],
+  });
+}
+
 /** Resolve the warehouse for a document; never silently picks a hard-coded id. */
 export async function resolveWarehouseId(
   tx: any,
@@ -121,8 +129,7 @@ export async function resolveWarehouseId(
 ): Promise<number | null> {
   if (preferred) return preferred;
   const wh =
-    (await tx.warehouse.findFirst({ where: { deletedAt: null } })) ||
-    (await tx.warehouse.findFirst());
+    (await findDefaultWarehouse(tx)) || (await tx.warehouse.findFirst());
   return wh ? wh.id : null;
 }
 
@@ -310,7 +317,7 @@ export async function requireWarehouseId(
       throw new BadRequestException(`Warehouse ${requested} not found`);
     return wh.id;
   }
-  const def = await tx.warehouse.findFirst({ where: { deletedAt: null } });
+  const def = await findDefaultWarehouse(tx);
   return def ? def.id : null;
 }
 

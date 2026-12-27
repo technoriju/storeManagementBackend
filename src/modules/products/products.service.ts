@@ -3,6 +3,7 @@ import { Prisma } from "@prisma/client";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateProductsDto } from "./dto/create-product.dto";
 import { UpdateProductsDto } from "./dto/update-product.dto";
+import { findDefaultWarehouse } from "../inventory/stock-ledger.helper";
 
 @Injectable()
 export class ProductsService {
@@ -431,9 +432,7 @@ export class ProductsService {
     }
     if (initialQty > 0) {
       try {
-        let warehouse = await this.prisma.warehouse.findFirst({
-          where: { deletedAt: null },
-        });
+        let warehouse = await findDefaultWarehouse(this.prisma);
         if (!warehouse) {
           warehouse = await this.prisma.warehouse.findFirst();
         }
@@ -622,9 +621,7 @@ export class ProductsService {
     }
 
     // Default warehouse for stock balance updates
-    let defaultWarehouse = await this.prisma.warehouse.findFirst({
-      where: { deletedAt: null },
-    });
+    let defaultWarehouse = await findDefaultWarehouse(this.prisma);
     if (!defaultWarehouse) {
       let branch =
         (await this.prisma.branch.findFirst({ where: { deletedAt: null } })) ||

@@ -6,6 +6,11 @@ import {
   ForbiddenException,
 } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
+import { resolveInterState } from "../../common/gst";
+import {
+  linkSourceDocument,
+  unlinkSourceDocument,
+} from "../../common/converted-document";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreatePurchaseDto } from "./dto/create-purchase.dto";
 import { UpdatePurchaseDto } from "./dto/update-purchase.dto";
@@ -250,6 +255,11 @@ export class PurchasesService {
             advancePayment: advanceVal,
             showPreviousBalance: Boolean(showPreviousBalance),
             notes: purchaseData.notes || null,
+            isInterState: await resolveInterState(
+              tx,
+              purchaseData.isInterState,
+              await this.supplierGstin(tx, resolvedSupplierId),
+            ),
             items: {
               create: resolvedItems.map((item) => ({
                 productId: item.productId,
@@ -268,6 +278,13 @@ export class PurchasesService {
           },
           include: { items: true },
         });
+
+        await linkSourceDocument(
+          tx,
+          "purchaseOrder",
+          purchaseData.purchaseOrderId,
+          purchase.id,
+        );
 
         // 4. Stock in (posted statuses only) + weighted average cost
         if (resolvedWarehouseId && isStockedStatus(purchase.status)) {
@@ -340,6 +357,15 @@ export class PurchasesService {
     } catch (_) {
       return this.formatPurchase(created);
     }
+  }
+
+  private async supplierGstin(tx: any, id: number | null) {
+    if (!id) return null;
+    const row = await tx.supplier.findUnique({
+      where: { id },
+      select: { gstin: true },
+    });
+    return row?.gstin ?? null;
   }
 
   /** Supplier for a purchase: a sent id must exist; a bare name must match exactly one supplier. */
@@ -1018,6 +1044,17 @@ export class PurchasesService {
           supplierName,
         );
       }
+      if (typeof purchaseData.isInterState === "boolean")
+        updateData.isInterState = purchaseData.isInterState;
+      else if (
+        updateData.supplierId !== undefined &&
+        updateData.supplierId !== (existing.supplierId ?? null)
+      )
+        updateData.isInterState = await resolveInterState(
+          tx,
+          undefined,
+          await this.supplierGstin(tx, updateData.supplierId),
+        );
       if (purchaseData.purchaseDate !== undefined)
         updateData.purchaseDate = new Date(purchaseData.purchaseDate);
       if (purchaseData.invoiceNumber !== undefined)
@@ -1217,6 +1254,7 @@ export class PurchasesService {
       });
       if (!claimed || claimed.count !== 1)
         throw new NotFoundException("Purchase not found");
+      await unlinkSourceDocument(tx, "purchaseOrder", existing.id);
 
       let targetWarehouseId = existing.warehouseId;
       if (!targetWarehouseId)

@@ -15,6 +15,7 @@ import {
 } from "./allocation.helper";
 import { normalizePaymentMethod } from "./payment-types";
 import { voidPayments } from "./payment-void.helper";
+import { accountForMethod, moveAccount } from "./payment-account.helper";
 
 /**
  * How a sale or purchase is paid. One rule for create, edit, return and delete:
@@ -67,7 +68,18 @@ export async function loadDocumentPayments(
 
   const own: DocumentPayments["own"] = [];
   const others: any[] = [];
+  const byPayment = new Map<unknown, any>();
   for (const l of links) {
+    // One payment can have reached this bill twice (freed credit that came back). Count it once
+    const first = byPayment.get(l.payment.id);
+    if (first) {
+      const both = money(linkAmount(first) + linkAmount(l));
+      await setLinkAllocation(tx, kind, l, 0);
+      await setLinkAllocation(tx, kind, first, both);
+      first.allocatedAmount = both;
+      continue;
+    }
+    byPayment.set(l.payment.id, l);
     if (isOwn(l.payment)) own.push({ payment: l.payment, link: l });
     else others.push(l);
   }
@@ -292,26 +304,35 @@ export async function settleDocument(
   const delta = o.cash === undefined ? 0 : money(o.cash - oldCash);
   let extra = 0;
   const setAmount = async (payment: any, amount: number) => {
-    if (payment.bankAccountId && tx.bankAccount?.update) {
-      const change = money(amount - Number(payment.amount || 0));
-      await tx.bankAccount.update({
-        where: { id: payment.bankAccountId },
-        data: {
-          currentBalance: { increment: kind === "sale" ? change : -change },
-          version: { increment: 1 },
-        },
-      });
+    const method = o.paymentMethod
+      ? normalizePaymentMethod(o.paymentMethod)
+      : undefined;
+    const data: any = { amount, updatedAt: new Date() };
+    if (method) data.paymentMethod = method;
+    if (payment.bankAccountId) {
+      const sign = kind === "sale" ? 1 : -1;
+      const account =
+        method && method !== payment.paymentMethod
+          ? await accountForMethod(tx, method)
+          : payment.bankAccountId;
+      if (account === payment.bankAccountId) {
+        const change = money(amount - Number(payment.amount || 0));
+        await moveAccount(tx, account, sign * change, payment.createdAt);
+      } else {
+        const old = Number(payment.amount || 0);
+        await moveAccount(
+          tx,
+          payment.bankAccountId,
+          -sign * old,
+          payment.createdAt,
+        );
+        await moveAccount(tx, account, sign * amount, payment.createdAt);
+        data.bankAccountId = account;
+        payment.bankAccountId = account;
+      }
     }
-    await tx.payment.update({
-      where: { id: payment.id },
-      data: {
-        amount,
-        ...(o.paymentMethod
-          ? { paymentMethod: normalizePaymentMethod(o.paymentMethod) }
-          : {}),
-        updatedAt: new Date(),
-      },
-    });
+    await tx.payment.update({ where: { id: payment.id }, data });
+    if (method) payment.paymentMethod = method;
     payment.amount = amount;
   };
   if (delta > 0) {
@@ -321,8 +342,10 @@ export async function settleDocument(
       if (own[0].link) own[0].link.allocatedAmount = linkAmount(own[0].link);
       await setAmount(primary, money(Number(primary.amount || 0) + delta));
     } else {
+      const bankAccountId = await accountForMethod(tx, o.paymentMethod);
       const created = await tx.payment.create({
         data: {
+          bankAccountId,
           paymentDate: o.paymentDate || new Date(),
           amount: delta,
           paymentMethod: normalizePaymentMethod(o.paymentMethod),
@@ -331,6 +354,7 @@ export async function settleDocument(
           [side.partyKey]: partyId,
         },
       });
+      await moveAccount(tx, bankAccountId, kind === "sale" ? delta : -delta);
       own.push({ payment: { ...created, amount: delta }, link: null });
     }
     extra = delta;

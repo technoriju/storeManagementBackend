@@ -21,6 +21,7 @@ import {
   setLinkAllocation,
 } from "./allocation.helper";
 import { normalizePaymentMethod, normalizePaymentType } from "./payment-types";
+import { accountForMethod, moveAccount } from "./payment-account.helper";
 
 @Injectable()
 export class PaymentsService {
@@ -147,21 +148,6 @@ export class PaymentsService {
     return normalizePaymentType(type) === "receive" ? amount : -amount;
   }
 
-  private async moveBank(
-    tx: any,
-    bankAccountId: number | null | undefined,
-    delta: number,
-  ) {
-    if (!bankAccountId || !delta) return;
-    await tx.bankAccount.update({
-      where: { id: bankAccountId },
-      data: {
-        currentBalance: { increment: Number(delta.toFixed(2)) },
-        version: { increment: 1 },
-      },
-    });
-  }
-
   private async requireBankAccount(tx: any, id: any): Promise<number | null> {
     if (id === undefined || id === null || id === "" || !(Number(id) > 0))
       return null;
@@ -251,7 +237,9 @@ export class PaymentsService {
           "supplier",
           supplierId,
         );
-        const resolvedBankId = await this.requireBankAccount(tx, bankAccountId);
+        const resolvedBankId =
+          (await this.requireBankAccount(tx, bankAccountId)) ??
+          (await accountForMethod(tx, resolvedMethod));
 
         const created = await tx.payment.create({
           data: {
@@ -269,7 +257,7 @@ export class PaymentsService {
           include: { customer: true, supplier: true },
         });
 
-        await this.moveBank(
+        await moveAccount(
           tx,
           resolvedBankId,
           this.bankEffect(resolvedType, Number(amount)),
@@ -404,6 +392,12 @@ export class PaymentsService {
           tx,
           data.bankAccountId,
         );
+      else if (
+        (before as any).bankAccountId &&
+        data.paymentMethod !== undefined &&
+        data.paymentMethod !== before.paymentMethod
+      )
+        data.bankAccountId = await accountForMethod(tx, data.paymentMethod);
 
       const updated = await tx.payment.update({
         where: { id: BigInt(id) },
@@ -442,15 +436,17 @@ export class PaymentsService {
       }
 
       // Bank: undo the old effect, apply the new one
-      await this.moveBank(
+      await moveAccount(
         tx,
         (before as any).bankAccountId,
         -this.bankEffect(before.type, Number(before.amount || 0)),
+        before.createdAt,
       );
-      await this.moveBank(
+      await moveAccount(
         tx,
         updated.bankAccountId,
         this.bankEffect(updated.type, Number(updated.amount || 0)),
+        before.createdAt,
       );
 
       const customerIds = new Set<number>();
@@ -486,10 +482,11 @@ export class PaymentsService {
         Number(payment.amount || 0),
         0,
       );
-      await this.moveBank(
+      await moveAccount(
         tx,
         (payment as any).bankAccountId,
         -this.bankEffect(payment.type, Number(payment.amount || 0)),
+        payment.createdAt,
       );
 
       if (payment.customerId) {

@@ -6,6 +6,7 @@ describe("ExpensesService.create", () => {
     branch: { findFirst: jest.fn().mockResolvedValue({ id: 1 }) },
     user: { findFirst: jest.fn().mockResolvedValue({ id: 1 }) },
     expense: { findUnique: jest.fn(), create: jest.fn() },
+    $transaction: jest.fn((cb: any) => cb(prisma)),
   };
   const service = new ExpensesService(prisma);
   const dto: any = {

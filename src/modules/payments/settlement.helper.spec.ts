@@ -223,6 +223,22 @@ describe.each<PartyKind>(["sale", "purchase"])("settling a %s", (kind) => {
     expect(db.cash()).toBe(1000);
   });
 
+  it("one payment linked twice to a bill is counted once", async () => {
+    const b = await db.bill(300, { cash: 300 });
+    const link = db.tx[kind === "sale" ? "salePayment" : "purchasePayment"];
+    const [first] = await link.findMany();
+    await link.update({
+      where: { id: first.id },
+      data: { allocatedAmount: 30 },
+    });
+    const { payment, id, ...same } = first;
+    await link.create({ data: { ...same, allocatedAmount: 270 } });
+    await db.settle(b, { total: 30, cash: 300 });
+    expect(db.cash()).toBe(300);
+    expect(await db.balance()).toBe(-270);
+    expect(db.applied(b)).toBe(30);
+  });
+
   it("an advance that is not asked for is left alone", async () => {
     await db.advance(500);
     const b = await db.bill(300);

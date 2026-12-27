@@ -74,10 +74,10 @@ export class DashboardService {
     const sevenDaysAgo = new Date(todayStart);
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
 
-    // 6 months ago (start of month) from target date
-    const sixMonthsAgo = new Date(
+    // 12 months (from the start of the first one) up to the target date
+    const yearStart = new Date(
       targetDate.getFullYear(),
-      targetDate.getMonth() - 5,
+      targetDate.getMonth() - 11,
       1,
       0,
       0,
@@ -295,7 +295,7 @@ export class DashboardService {
           .findMany({
             where: {
               ...branchFilter,
-              saleDate: { gte: sixMonthsAgo },
+              saleDate: { gte: yearStart },
               status: { in: POSTED_STATUS_VALUES },
               deletedAt: null,
             },
@@ -308,7 +308,7 @@ export class DashboardService {
           .findMany({
             where: {
               ...branchFilter,
-              purchaseDate: { gte: sixMonthsAgo },
+              purchaseDate: { gte: yearStart },
               status: { in: POSTED_STATUS_VALUES },
               deletedAt: null,
             },
@@ -327,18 +327,15 @@ export class DashboardService {
           })
           .catch(() => []),
 
-        // 19. Low stock product count
-        this.prisma.product
-          .count({
-            where: {
-              deletedAt: null,
-              stockBalances: {
-                some: {
-                  quantity: { lte: 5 },
-                },
-              },
-            },
+        // 19. Low stock product count (stock of all warehouses together)
+        this.prisma.stockBalance
+          .groupBy({
+            by: ["productId"],
+            where: { product: { deletedAt: null } },
+            _sum: { quantity: true },
+            having: { quantity: { _sum: { lte: 5 } } },
           })
+          .then((rows) => rows.length)
           .catch(() => 0),
 
         // 20. Customer repeat purchase distribution
@@ -458,7 +455,6 @@ export class DashboardService {
         };
       });
 
-      // Monthly Data (last 6 months)
       const monthNames = [
         "Jan",
         "Feb",
@@ -473,11 +469,34 @@ export class DashboardService {
         "Nov",
         "Dec",
       ];
+      // Daily data (last 30 days)
+      const dailyMap = new Map<
+        string,
+        { label: string; sales: number; purchase: number }
+      >();
+      for (let i = 29; i >= 0; i--) {
+        const d = new Date(yr, mo, da - i);
+        dailyMap.set(dayOf(d), {
+          label: `${d.getDate()} ${monthNames[d.getMonth()]}`,
+          sales: 0,
+          purchase: 0,
+        });
+      }
+      for (const s of monthlySalesRaw) {
+        const entry = dailyMap.get(dayOf(s.saleDate));
+        if (entry) entry.sales += Number(s.grandTotal || 0);
+      }
+      for (const p of monthlyPurchasesRaw) {
+        const entry = dailyMap.get(dayOf(p.purchaseDate));
+        if (entry) entry.purchase += Number(p.grandTotal || 0);
+      }
+
+      // Monthly data (last 12 months)
       const monthlyMap = new Map<
         string,
         { label: string; sales: number; purchase: number }
       >();
-      for (let i = 5; i >= 0; i--) {
+      for (let i = 11; i >= 0; i--) {
         const d = new Date(
           targetDate.getFullYear(),
           targetDate.getMonth() - i,
@@ -509,13 +528,16 @@ export class DashboardService {
         }
       }
 
-      const monthlySalesData: ChartPointDto[] = Array.from(
-        monthlyMap.values(),
-      ).map((m) => ({
-        label: m.label,
-        sales: Math.round(m.sales),
-        purchase: Math.round(m.purchase),
-      }));
+      const points = (
+        map: Map<string, { label: string; sales: number; purchase: number }>,
+      ): ChartPointDto[] =>
+        Array.from(map.values()).map((m) => ({
+          label: m.label,
+          sales: Math.round(m.sales),
+          purchase: Math.round(m.purchase),
+        }));
+      const dailySalesData = points(dailyMap);
+      const yearlySalesData = points(monthlyMap);
 
       const metrics: DashboardMetricsDto = {
         selectedDate: dayKey,
@@ -551,7 +573,9 @@ export class DashboardService {
         recentSales,
         hourlySalesData,
         weeklySalesData,
-        monthlySalesData,
+        monthlySalesData: yearlySalesData.slice(-6),
+        dailySalesData,
+        yearlySalesData,
         customerDistribution: {
           firstTime,
           returnCount,

@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsString,
   IsInt,
   IsOptional,
@@ -147,4 +148,14 @@ export class CreateSaleDto {
   @IsOptional()
   @IsNumber()
   cashReceived?: number;
+
+  /** GST of this bill is IGST, as printed on it. Missing: decided from both GSTINs. */
+  @IsOptional()
+  @IsBoolean()
+  isInterState?: boolean;
+
+  /** Quotation this bill was made from */
+  @IsOptional()
+  @IsNumericId()
+  quotationId?: string | number;
 }

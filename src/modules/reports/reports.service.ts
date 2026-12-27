@@ -3,6 +3,7 @@ import {
   lineBaseQuantity,
   POSTED_STATUS_VALUES,
 } from "../inventory/stock-ledger.helper";
+import { splitTax } from "../../common/gst";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { ReportFiltersDto } from "./dto/report-filters.dto";
 
@@ -1335,6 +1336,7 @@ export class ReportsService {
     };
     const party = { select: { name: true, gstin: true } };
     const amounts = { subTotal: true, taxTotal: true };
+    const inter = { isInterState: true };
 
     const [sales, purchases, saleReturns, purchaseReturns] = await Promise.all([
       this.prisma.sale.findMany({
@@ -1342,6 +1344,7 @@ export class ReportsService {
         select: {
           ...amounts,
           id: true,
+          ...inter,
           invoiceNumber: true,
           saleDate: true,
           grandTotal: true,
@@ -1353,6 +1356,7 @@ export class ReportsService {
         select: {
           ...amounts,
           id: true,
+          ...inter,
           invoiceNumber: true,
           purchaseDate: true,
           grandTotal: true,
@@ -1371,7 +1375,7 @@ export class ReportsService {
           returnNumber: true,
           returnDate: true,
           totalAmount: true,
-          sale: { select: { customer: party } },
+          sale: { select: { ...inter, customer: party } },
         },
       }),
       this.prisma.purchaseReturn.findMany({
@@ -1386,7 +1390,7 @@ export class ReportsService {
           returnNumber: true,
           returnDate: true,
           totalAmount: true,
-          purchase: { select: { supplier: party } },
+          purchase: { select: { ...inter, supplier: party } },
         },
       }),
     ]);
@@ -1398,6 +1402,7 @@ export class ReportsService {
       date: Date,
       who: { name: string; gstin: string | null } | null | undefined,
       total: any,
+      isInterState: boolean | undefined,
       sign = 1,
     ) => {
       const tax = this.toNumber(doc.taxTotal) * sign;
@@ -1413,16 +1418,22 @@ export class ReportsService {
         partyName: who?.name || "Walk-in",
         gstin: who?.gstin || "Unregistered",
         taxableValue: Number((taxable * sign).toFixed(2)),
-        cgst: Number((tax / 2).toFixed(2)),
-        sgst: Number((tax / 2).toFixed(2)),
-        igst: 0,
+        ...splitTax(tax, isInterState),
         totalTax: tax,
         totalAmount: this.toNumber(total) * sign,
       };
     };
     const output = [
       ...sales.map((s: any) =>
-        row("SALE", s, s.invoiceNumber, s.saleDate, s.customer, s.grandTotal),
+        row(
+          "SALE",
+          s,
+          s.invoiceNumber,
+          s.saleDate,
+          s.customer,
+          s.grandTotal,
+          s.isInterState,
+        ),
       ),
       ...saleReturns.map((r: any) =>
         row(
@@ -1432,6 +1443,7 @@ export class ReportsService {
           r.returnDate,
           r.sale?.customer,
           r.totalAmount,
+          r.sale?.isInterState,
           -1,
         ),
       ),
@@ -1445,6 +1457,7 @@ export class ReportsService {
           p.purchaseDate,
           p.supplier,
           p.grandTotal,
+          p.isInterState,
         ),
       ),
       ...purchaseReturns.map((r: any) =>
@@ -1455,6 +1468,7 @@ export class ReportsService {
           r.returnDate,
           r.purchase?.supplier,
           r.totalAmount,
+          r.purchase?.isInterState,
           -1,
         ),
       ),
@@ -1464,14 +1478,14 @@ export class ReportsService {
       const totalTax = Number(
         rows.reduce((sum, r) => sum + r.totalTax, 0).toFixed(2),
       );
+      const igst = Number(rows.reduce((sum, r) => sum + r.igst, 0).toFixed(2));
       return {
         taxableValue: Number(
           rows.reduce((sum, r) => sum + r.taxableValue, 0).toFixed(2),
         ),
         totalTax,
-        cgst: Number((totalTax / 2).toFixed(2)),
-        sgst: Number((totalTax / 2).toFixed(2)),
-        igst: 0,
+        ...splitTax(totalTax - igst, false),
+        igst,
       };
     };
     const outputGst = totals(output);

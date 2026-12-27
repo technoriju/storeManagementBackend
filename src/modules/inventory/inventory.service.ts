@@ -7,16 +7,18 @@ import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.se
 import { AddStockDto } from "./dto/add-stock.dto";
 import { AdjustStockDto, StockAdjustmentType } from "./dto/adjust-stock.dto";
 import { QueryStockDto } from "./dto/query-stock.dto";
-import { applyStockDelta, updateAverageCost } from "./stock-ledger.helper";
+import {
+  applyStockDelta,
+  findDefaultWarehouse,
+  updateAverageCost,
+} from "./stock-ledger.helper";
 
 @Injectable()
 export class InventoryService {
   constructor(private readonly prisma: PrismaService) {}
 
   private async getOrCreateDefaultWarehouse(): Promise<number> {
-    const existingWarehouse = await this.prisma.warehouse.findFirst({
-      where: { deletedAt: null },
-    });
+    const existingWarehouse = await findDefaultWarehouse(this.prisma);
     if (existingWarehouse) {
       return existingWarehouse.id;
     }
@@ -135,6 +137,8 @@ export class InventoryService {
         lowStockLevel,
         currentStock,
         stockValue,
+        // Sold more than was there, in at least one warehouse
+        belowZero: filteredBalances.some((b) => Number(b.quantity || 0) < 0),
         status,
         warehouses: (p.stockBalances || []).map((b) => ({
           warehouseId: b.warehouseId,
@@ -159,11 +163,16 @@ export class InventoryService {
       outOfStockCount: items.filter((item) => item.status === "OUT_OF_STOCK")
         .length,
       inStockCount: items.filter((item) => item.status === "IN_STOCK").length,
+      belowZeroCount: items.filter((item) => item.belowZero).length,
     };
 
     if (query.status) {
       const filterStatus = query.status.toUpperCase();
-      items = items.filter((item) => item.status === filterStatus);
+      items = items.filter((item) =>
+        filterStatus === "BELOW_ZERO"
+          ? item.belowZero
+          : item.status === filterStatus,
+      );
     }
 
     // Pagination

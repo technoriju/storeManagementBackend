@@ -12,6 +12,8 @@ import { DevicesModule } from "./modules/devices/devices.module";
 import { CompaniesModule } from "./modules/companies/companies.module";
 import { BranchesModule } from "./modules/branches/branches.module";
 import { WarehousesModule } from "./modules/warehouses/warehouses.module";
+import { StockTransfersModule } from "./modules/stock-transfers/stock-transfers.module";
+import { TaxRatesModule } from "./modules/tax-rates/tax-rates.module";
 import { ProductsModule } from "./modules/products/products.module";
 import { CategoriesModule } from "./modules/categories/categories.module";
 import { BrandsModule } from "./modules/brands/brands.module";
@@ -60,6 +62,8 @@ import { SettingsModule } from "./modules/settings/settings.module";
     CompaniesModule,
     BranchesModule,
     WarehousesModule,
+    StockTransfersModule,
+    TaxRatesModule,
     ProductsModule,
     CategoriesModule,
     BrandsModule,

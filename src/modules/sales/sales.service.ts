@@ -6,6 +6,11 @@ import {
   ConflictException,
 } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
+import { resolveInterState } from "../../common/gst";
+import {
+  linkSourceDocument,
+  unlinkSourceDocument,
+} from "../../common/converted-document";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateSaleDto } from "./dto/create-sale.dto";
 import { UpdateSaleDto } from "./dto/update-sale.dto";
@@ -113,7 +118,7 @@ export class SalesService {
       });
       if (already) {
         try {
-          return await this.findOne(already.id);
+          return await this.withShortages(await this.findOne(already.id));
         } catch (_) {
           return this.formatSale(already);
         }
@@ -172,6 +177,7 @@ export class SalesService {
         }
 
         let resolvedCustomerId: number | null = null;
+        let customerGstin: string | null = null;
         if (saleData.customerId) {
           const cust = await tx.customer.findUnique({
             where: { id: saleData.customerId },
@@ -181,6 +187,7 @@ export class SalesService {
               `Customer ${saleData.customerId} not found`,
             );
           resolvedCustomerId = cust.id;
+          customerGstin = cust.gstin;
         }
 
         // Customer balance adjustment (audit SAL-02). Only an explicit `balanceAdjustment` changes
@@ -243,6 +250,11 @@ export class SalesService {
             advancePayment: advanceVal,
             showPreviousBalance: Boolean(saleData.showPreviousBalance),
             notes: saleData.notes || null,
+            isInterState: await resolveInterState(
+              tx,
+              saleData.isInterState,
+              customerGstin,
+            ),
             branchId: resolvedBranchId,
             warehouseId: resolvedWarehouseId,
             customerId: resolvedCustomerId,
@@ -265,6 +277,13 @@ export class SalesService {
           },
           include: { items: true },
         });
+
+        await linkSourceDocument(
+          tx,
+          "quotation",
+          saleData.quotationId,
+          sale.id,
+        );
 
         // 4. Stock moves only for posted statuses (Completed)
         if (resolvedWarehouseId && isStockedStatus(sale.status)) {
@@ -351,10 +370,36 @@ export class SalesService {
     }
 
     try {
-      return await this.findOne(created.id);
+      return await this.withShortages(await this.findOne(created.id));
     } catch (_) {
       return this.formatSale(created);
     }
+  }
+
+  /**
+   * Two devices can both sell the last piece while they are offline. Both bills are real, so both
+   * are kept; the answer names the products whose stock is now below zero, and the app warns.
+   */
+  private async withShortages(sale: any) {
+    if (!sale?.warehouseId || !isStockedStatus(sale.status)) return sale;
+    const short: any[] =
+      (await this.prisma.stockBalance?.findMany?.({
+        where: {
+          warehouseId: sale.warehouseId,
+          productId: { in: sale.items.map((i: any) => i.productId) },
+          quantity: { lt: 0 },
+        },
+        include: { product: { select: { name: true } } },
+      })) || [];
+    if (short.length === 0) return sale;
+    return {
+      ...sale,
+      stockShortages: short.map((b) => ({
+        productId: Number(b.productId),
+        productName: b.product.name,
+        quantity: Number(b.quantity),
+      })),
+    };
   }
 
   private readonly saleInclude = {
@@ -898,6 +943,8 @@ export class SalesService {
       if (shipping !== undefined) updateData.shipping = shipping;
       if (saleData.status !== undefined) updateData.status = saleData.status;
       if (saleData.notes !== undefined) updateData.notes = saleData.notes;
+      if (typeof saleData.isInterState === "boolean")
+        updateData.isInterState = saleData.isInterState;
       if (saleData.previousDue !== undefined)
         updateData.previousDue = Number(saleData.previousDue);
       if (saleData.advancePayment !== undefined)
@@ -931,6 +978,15 @@ export class SalesService {
               `Customer ${saleData.customerId} not found`,
             );
           cId = cust.id;
+          if (
+            cId !== existing.customerId &&
+            typeof saleData.isInterState !== "boolean"
+          )
+            updateData.isInterState = await resolveInterState(
+              tx,
+              undefined,
+              cust.gstin,
+            );
         }
         updateData.customerId = cId;
       }
@@ -1105,6 +1161,7 @@ export class SalesService {
       });
       if (!claimed || claimed.count !== 1)
         throw new NotFoundException("Sale not found");
+      await unlinkSourceDocument(tx, "quotation", existing.id);
 
       // 1. Restore stock only if this sale moved it, minus what returns already put back
       let targetWarehouseId = existing.warehouseId;
