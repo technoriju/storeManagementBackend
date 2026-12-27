@@ -106,6 +106,7 @@ describe("ReportsService", () => {
       ]),
     },
     income: {
+      findMany: jest.fn().mockResolvedValue([]),
       aggregate: jest.fn().mockResolvedValue({ _sum: { amount: 70 } }),
     },
     expense: {
@@ -191,10 +192,31 @@ describe("ReportsService", () => {
             { type: "receive", amount: 700 },
             { type: "pay", amount: 100 },
           ],
-          sales: [
-            { grandTotal: 600, returns: [{ totalAmount: 100 }] },
-            { grandTotal: 400, returns: [] },
-          ],
+          sales: [{ grandTotal: 600 }, { grandTotal: 400 }],
+        },
+      ]),
+    },
+    saleReturn: {
+      aggregate: jest.fn().mockResolvedValue({ _sum: { totalAmount: 40 } }),
+      findMany: jest.fn().mockResolvedValue([
+        {
+          id: 1n,
+          returnNumber: "SR-1",
+          returnDate: new Date(2026, 8, 5),
+          totalAmount: 100,
+          sale: { customerId: "cust-1", invoiceNumber: "INV-001" },
+        },
+      ]),
+    },
+    purchaseReturn: {
+      aggregate: jest.fn().mockResolvedValue({ _sum: { totalAmount: 60 } }),
+      findMany: jest.fn().mockResolvedValue([
+        {
+          id: 2n,
+          returnNumber: "PR-1",
+          returnDate: new Date(2026, 8, 5),
+          totalAmount: 200,
+          purchase: { supplierId: "sup-1", invoiceNumber: "BILL-001" },
         },
       ]),
     },
@@ -206,7 +228,7 @@ describe("ReportsService", () => {
           phone: "9876543210",
           gstin: "29XYZDE1234F1Z5",
           payments: [{ type: "pay", amount: 1200 }],
-          purchases: [{ grandTotal: 2000, returns: [{ totalAmount: 200 }] }],
+          purchases: [{ grandTotal: 2000 }],
         },
       ]),
     },
@@ -318,6 +340,70 @@ describe("ReportsService", () => {
     expect(res.data[0].paidAmount).toBe(1000);
     expect(res.data[0].dueAmount).toBe(130);
     expect(res.summary.totalDue).toBe(130);
+  });
+
+  it("1c. sales, purchase and invoice report show what was returned", async () => {
+    const [bill] = await mockPrisma.sale.findMany();
+    const returned = [
+      { ...bill, returns: [{ totalAmount: 30 }, { totalAmount: 10 }] },
+    ];
+    mockPrisma.sale.findMany
+      .mockResolvedValueOnce(returned)
+      .mockResolvedValueOnce(returned);
+    const sales = await service.getSalesReport({ search: "INV" } as any);
+    expect(sales.data[0].returnedAmount).toBe(40);
+    expect(sales.summary.totalReturned).toBe(40);
+    // Returns of exactly the listed bills
+    const [args] = mockPrisma.saleReturn.aggregate.mock.lastCall as any;
+    const [bills] = mockPrisma.sale.aggregate.mock.lastCall as any;
+    expect(args.where).toEqual({ deletedAt: null, sale: bills.where });
+    const invoices = await service.getInvoiceReport({});
+    expect(invoices.data[0].returnedAmount).toBe(40);
+    expect(invoices.summary.totalReturned).toBe(40);
+    const purchases = await service.getPurchaseReport({});
+    expect(purchases.data[0].returnedAmount).toBe(0);
+    expect(purchases.summary.totalReturned).toBe(60);
+  });
+
+  it("1d. annual report shows returns in the month of the bill, the sales stay as billed", async () => {
+    const [sale] = await mockPrisma.sale.findMany();
+    const [purchase] = await mockPrisma.purchase.findMany();
+    mockPrisma.sale.findMany.mockResolvedValueOnce([
+      {
+        ...sale,
+        saleDate: new Date(2026, 2, 31),
+        grandTotal: 500,
+        returns: [{ totalAmount: 30.5 }, { totalAmount: 10 }],
+      },
+    ]);
+    // Net profit of the month: 100
+    jest.spyOn(service as any, "profitRows").mockResolvedValueOnce({
+      rows: [{ saleDate: new Date(2026, 2, 31), grossProfit: 100 }],
+      estimatedLines: 0,
+    });
+    mockPrisma.expense.findMany.mockResolvedValueOnce([]);
+    mockPrisma.purchase.findMany.mockResolvedValueOnce([
+      {
+        ...purchase,
+        purchaseDate: new Date(2026, 4, 1),
+        grandTotal: 800,
+        returns: [{ totalAmount: 200 }],
+      },
+    ]);
+    const { months, summary } = await service.getAnnualReport({ year: 2026 });
+    expect(months[2]).toMatchObject({ sales: 500, salesReturned: 40.5 });
+    expect(months[4]).toMatchObject({ purchases: 800, purchasesReturned: 200 });
+    expect(summary).toMatchObject({
+      totalTurnover: 500,
+      totalSalesReturned: 40.5,
+      totalPurchases: 800,
+      totalPurchasesReturned: 200,
+    });
+    // 100 on 500 - 40.5
+    expect(months[2].margin).toBe(21.8);
+    expect(summary.avgNetMargin).toBe(21.8);
+    const [args] = mockPrisma.purchase.findMany.mock.lastCall as any;
+    expect(args.select.returns.where).toEqual({ deletedAt: null });
   });
 
   it("1b. should count only completed bills unless a status is asked for", async () => {
@@ -483,6 +569,27 @@ describe("ReportsService", () => {
     expect(res.summary.totalCustomers).toBe(1);
     expect(res.summary.totalOutstanding).toBe(300); // 1000 billed - 600 paid - 100 returned = 300
     expect(res.data[0].outstandingBalance).toBe(300);
+    expect(res.data[0].totalReturned).toBe(100);
+    expect(res.summary.totalReturned).toBe(100);
+  });
+
+  it("6b. returns count on the day of the return, listed for one customer", async () => {
+    const res: any = await service.getCustomerOutstanding({
+      customerId: "7",
+      startDate: "2026-09-01",
+      endDate: "2026-09-30",
+    } as any);
+    const [args] = mockPrisma.saleReturn.findMany.mock.lastCall as any;
+    expect(args.where.returnDate).toBeDefined();
+    expect(args.where.sale.customerId).toBe(7);
+    expect(args.where.sale.saleDate).toBeUndefined();
+    expect(res.data[0].returns).toEqual([
+      expect.objectContaining({
+        returnNumber: "SR-1",
+        invoiceNumber: "INV-001",
+        totalAmount: 100,
+      }),
+    ]);
   });
 
   it("7. should return supplier outstanding", async () => {
@@ -490,6 +597,8 @@ describe("ReportsService", () => {
     expect(res.summary.totalSuppliers).toBe(1);
     expect(res.summary.totalOutstandingPayable).toBe(600); // 2000 purchased - 1200 paid - 200 returned = 600
     expect(res.data[0].outstandingBalance).toBe(600);
+    expect(res.data[0].totalReturned).toBe(200);
+    expect(res.summary.totalReturned).toBe(200);
   });
 
   it("8. should return payment report", async () => {

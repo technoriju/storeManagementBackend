@@ -54,6 +54,14 @@ export class ReportsService {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   }
 
+  private sumReturns(returns?: { totalAmount: any }[]): number {
+    return Number(
+      (returns || [])
+        .reduce((sum, r) => sum + this.toNumber(r.totalAmount), 0)
+        .toFixed(2),
+    );
+  }
+
   private isMoneyIn(type?: string | null): boolean {
     return ["receive", "received"].includes((type || "receive").toLowerCase());
   }
@@ -100,7 +108,12 @@ export class ReportsService {
     };
 
     // Database Aggregation
-    const [aggregate, totalRecords, sales] = await Promise.all([
+    const [returned, aggregate, totalRecords, sales] = await Promise.all([
+      // All returns of the listed bills, so that total - returned - paid = due
+      this.prisma.saleReturn.aggregate({
+        where: { deletedAt: null, sale: where },
+        _sum: { totalAmount: true },
+      }),
       this.prisma.sale.aggregate({
         where,
         _count: { id: true },
@@ -130,6 +143,10 @@ export class ReportsService {
             select: { payment: { select: { paymentMethod: true } } },
             take: 1,
           },
+          returns: {
+            where: { deletedAt: null },
+            select: { totalAmount: true },
+          },
           _count: { select: { items: true } },
         },
       }),
@@ -158,6 +175,7 @@ export class ReportsService {
         taxTotal: this.toNumber(sale.taxTotal),
         discountTotal: this.toNumber(sale.discountTotal),
         grandTotal,
+        returnedAmount: this.sumReturns(sale.returns),
         paidAmount,
         dueAmount,
       };
@@ -170,6 +188,7 @@ export class ReportsService {
         totalTaxTotal: this.toNumber(aggregate._sum.taxTotal),
         totalDiscountTotal: this.toNumber(aggregate._sum.discountTotal),
         totalGrandTotal: this.toNumber(aggregate._sum.grandTotal),
+        totalReturned: this.toNumber(returned._sum.totalAmount),
         totalPaid: this.toNumber(aggregate._sum.paid),
         totalDue: this.toNumber(aggregate._sum.due),
       },
@@ -208,7 +227,12 @@ export class ReportsService {
       }),
     };
 
-    const [aggregate, totalRecords, purchases] = await Promise.all([
+    const [returned, aggregate, totalRecords, purchases] = await Promise.all([
+      // All returns of the listed bills, so that total - returned - paid = due
+      this.prisma.purchaseReturn.aggregate({
+        where: { deletedAt: null, purchase: where },
+        _sum: { totalAmount: true },
+      }),
       this.prisma.purchase.aggregate({
         where,
         _count: { id: true },
@@ -231,6 +255,10 @@ export class ReportsService {
           supplier: { select: { id: true, name: true, phone: true } },
           branch: { select: { id: true, name: true } },
           warehouse: { select: { id: true, name: true } },
+          returns: {
+            where: { deletedAt: null },
+            select: { totalAmount: true },
+          },
           _count: { select: { items: true } },
         },
       }),
@@ -258,6 +286,7 @@ export class ReportsService {
         taxTotal: this.toNumber(purchase.taxTotal),
         discountTotal: this.toNumber(purchase.discountTotal),
         grandTotal,
+        returnedAmount: this.sumReturns(purchase.returns),
         paidAmount,
         dueAmount,
       };
@@ -270,6 +299,7 @@ export class ReportsService {
         totalTaxTotal: this.toNumber(aggregate._sum.taxTotal),
         totalDiscountTotal: this.toNumber(aggregate._sum.discountTotal),
         totalGrandTotal: this.toNumber(aggregate._sum.grandTotal),
+        totalReturned: this.toNumber(returned._sum.totalAmount),
         totalPaid: this.toNumber(aggregate._sum.paid),
         totalDue: this.toNumber(aggregate._sum.due),
       },
@@ -785,17 +815,41 @@ export class ReportsService {
             ...(filters.branchId && { branchId: filters.branchId }),
             ...(filters.warehouseId && { warehouseId: filters.warehouseId }),
           },
-          include: {
-            returns: {
-              where: { deletedAt: null },
-              select: { totalAmount: true },
-            },
-          },
         },
       },
     });
 
+    // By the day of the return, like the payments: the bill can be from an earlier period
+    const returns = await this.prisma.saleReturn.findMany({
+      where: {
+        deletedAt: null,
+        ...(dateRange && { returnDate: dateRange }),
+        sale: {
+          deletedAt: null,
+          status: { in: POSTED_STATUS_VALUES },
+          customerId: filters.customerId
+            ? Number(filters.customerId)
+            : { not: null },
+          ...(filters.branchId && { branchId: filters.branchId }),
+          ...(filters.warehouseId && { warehouseId: filters.warehouseId }),
+        },
+      },
+      select: {
+        id: true,
+        returnNumber: true,
+        returnDate: true,
+        totalAmount: true,
+        sale: { select: { customerId: true, invoiceNumber: true } },
+      },
+    });
+    const returnsOf = new Map<string, typeof returns>();
+    for (const r of returns) {
+      const key = String(r.sale.customerId);
+      returnsOf.set(key, [...(returnsOf.get(key) || []), r]);
+    }
+
     let overallBilled = 0;
+    let overallReturned = 0;
     let overallPaid = 0;
     let overallOutstanding = 0;
     let customersWithDue = 0;
@@ -803,13 +857,11 @@ export class ReportsService {
     const formattedList = customers.map((customer) => {
       let totalBilled = 0;
       let totalPaid = 0;
-      let totalReturned = 0;
+      const partyReturns = returnsOf.get(String(customer.id)) || [];
+      const totalReturned = this.sumReturns(partyReturns);
 
       customer.sales.forEach((sale) => {
         totalBilled += this.toNumber(sale.grandTotal);
-        sale.returns.forEach((r) => {
-          totalReturned += this.toNumber(r.totalAmount);
-        });
       });
       // Each payment once, however many bills it covers; refunds given back are taken off
       customer.payments?.forEach((p) => {
@@ -830,6 +882,7 @@ export class ReportsService {
       if (outstanding > 0) customersWithDue++;
 
       overallBilled += totalBilled;
+      overallReturned += totalReturned;
       overallPaid += totalPaid;
       overallOutstanding += Math.max(0, outstanding);
 
@@ -844,7 +897,17 @@ export class ReportsService {
         totalSalesCount: customer.sales.length,
         totalBilled: Number(totalBilled.toFixed(2)),
         totalPaid: Number(totalPaid.toFixed(2)),
-        totalReturned: Number(totalReturned.toFixed(2)),
+        totalReturned,
+        // The single documents, for the statement of one customer
+        ...(filters.customerId && {
+          returns: partyReturns.map((r) => ({
+            id: r.id,
+            returnNumber: r.returnNumber,
+            returnDate: r.returnDate,
+            invoiceNumber: r.sale.invoiceNumber,
+            totalAmount: this.toNumber(r.totalAmount),
+          })),
+        }),
         outstandingBalance: outstanding,
         status: outstanding > 0 ? "Overdue" : "Clear",
       };
@@ -861,6 +924,7 @@ export class ReportsService {
         totalCustomers: totalRecords,
         customersWithOutstanding: customersWithDue,
         totalBilled: Number(overallBilled.toFixed(2)),
+        totalReturned: Number(overallReturned.toFixed(2)),
         totalPaid: Number(overallPaid.toFixed(2)),
         totalOutstanding: Number(overallOutstanding.toFixed(2)),
       },
@@ -914,17 +978,41 @@ export class ReportsService {
             ...(filters.branchId && { branchId: filters.branchId }),
             ...(filters.warehouseId && { warehouseId: filters.warehouseId }),
           },
-          include: {
-            returns: {
-              where: { deletedAt: null },
-              select: { totalAmount: true },
-            },
-          },
         },
       },
     });
 
+    // By the day of the return, like the payments: the bill can be from an earlier period
+    const returns = await this.prisma.purchaseReturn.findMany({
+      where: {
+        deletedAt: null,
+        ...(dateRange && { returnDate: dateRange }),
+        purchase: {
+          deletedAt: null,
+          status: { in: POSTED_STATUS_VALUES },
+          supplierId: filters.supplierId
+            ? Number(filters.supplierId)
+            : { not: null },
+          ...(filters.branchId && { branchId: filters.branchId }),
+          ...(filters.warehouseId && { warehouseId: filters.warehouseId }),
+        },
+      },
+      select: {
+        id: true,
+        returnNumber: true,
+        returnDate: true,
+        totalAmount: true,
+        purchase: { select: { supplierId: true, invoiceNumber: true } },
+      },
+    });
+    const returnsOf = new Map<string, typeof returns>();
+    for (const r of returns) {
+      const key = String(r.purchase.supplierId);
+      returnsOf.set(key, [...(returnsOf.get(key) || []), r]);
+    }
+
     let overallPurchased = 0;
+    let overallReturned = 0;
     let overallPaid = 0;
     let overallOutstanding = 0;
     let suppliersWithDue = 0;
@@ -932,13 +1020,11 @@ export class ReportsService {
     const formattedList = suppliers.map((supplier) => {
       let totalPurchased = 0;
       let totalPaid = 0;
-      let totalReturned = 0;
+      const partyReturns = returnsOf.get(String(supplier.id)) || [];
+      const totalReturned = this.sumReturns(partyReturns);
 
       supplier.purchases.forEach((purchase) => {
         totalPurchased += this.toNumber(purchase.grandTotal);
-        purchase.returns.forEach((r) => {
-          totalReturned += this.toNumber(r.totalAmount);
-        });
       });
       // Each payment once, however many bills it covers; refunds given back are taken off
       supplier.payments?.forEach((p) => {
@@ -959,6 +1045,7 @@ export class ReportsService {
       if (outstanding > 0) suppliersWithDue++;
 
       overallPurchased += totalPurchased;
+      overallReturned += totalReturned;
       overallPaid += totalPaid;
       overallOutstanding += Math.max(0, outstanding);
 
@@ -973,7 +1060,17 @@ export class ReportsService {
         totalPurchasesCount: supplier.purchases.length,
         totalPurchased: Number(totalPurchased.toFixed(2)),
         totalPaid: Number(totalPaid.toFixed(2)),
-        totalReturned: Number(totalReturned.toFixed(2)),
+        totalReturned,
+        // The single documents, for the statement of one supplier
+        ...(filters.supplierId && {
+          returns: partyReturns.map((r) => ({
+            id: r.id,
+            returnNumber: r.returnNumber,
+            returnDate: r.returnDate,
+            invoiceNumber: r.purchase.invoiceNumber,
+            totalAmount: this.toNumber(r.totalAmount),
+          })),
+        }),
         outstandingBalance: outstanding,
         status: outstanding > 0 ? "Pending" : "Clear",
       };
@@ -989,6 +1086,7 @@ export class ReportsService {
         totalSuppliers: totalRecords,
         suppliersWithPayable: suppliersWithDue,
         totalPurchased: Number(overallPurchased.toFixed(2)),
+        totalReturned: Number(overallReturned.toFixed(2)),
         totalPaid: Number(overallPaid.toFixed(2)),
         totalOutstandingPayable: Number(overallOutstanding.toFixed(2)),
       },
@@ -2372,47 +2470,57 @@ export class ReportsService {
       }),
     };
 
-    const [paidCount, aggregate, totalRecords, sales] = await Promise.all([
-      this.prisma.sale.count({ where: { ...where, paymentStatus: "Paid" } }),
-      this.prisma.sale.aggregate({
-        where,
-        _count: { id: true },
-        _sum: {
-          subTotal: true,
-          taxTotal: true,
-          discountTotal: true,
-          grandTotal: true,
-          paid: true,
-          due: true,
-        },
-      }),
-      this.prisma.sale.count({ where }),
-      this.prisma.sale.findMany({
-        where,
-        skip,
-        take: limit,
-        orderBy: { saleDate: filters.sortOrder === "asc" ? "asc" : "desc" },
-        include: {
-          customer: {
-            select: { id: true, name: true, phone: true, email: true },
+    const [returned, paidCount, aggregate, totalRecords, sales] =
+      await Promise.all([
+        // All returns of the listed bills, so that total - returned - paid = due
+        this.prisma.saleReturn.aggregate({
+          where: { deletedAt: null, sale: where },
+          _sum: { totalAmount: true },
+        }),
+        this.prisma.sale.count({ where: { ...where, paymentStatus: "Paid" } }),
+        this.prisma.sale.aggregate({
+          where,
+          _count: { id: true },
+          _sum: {
+            subTotal: true,
+            taxTotal: true,
+            discountTotal: true,
+            grandTotal: true,
+            paid: true,
+            due: true,
           },
-          branch: { select: { id: true, name: true } },
-          payments: {
-            where: { deletedAt: null, payment: this.realMoney },
-            include: {
-              payment: {
-                select: {
-                  id: true,
-                  amount: true,
-                  paymentMethod: true,
-                  paymentDate: true,
+        }),
+        this.prisma.sale.count({ where }),
+        this.prisma.sale.findMany({
+          where,
+          skip,
+          take: limit,
+          orderBy: { saleDate: filters.sortOrder === "asc" ? "asc" : "desc" },
+          include: {
+            customer: {
+              select: { id: true, name: true, phone: true, email: true },
+            },
+            branch: { select: { id: true, name: true } },
+            returns: {
+              where: { deletedAt: null },
+              select: { totalAmount: true },
+            },
+            payments: {
+              where: { deletedAt: null, payment: this.realMoney },
+              include: {
+                payment: {
+                  select: {
+                    id: true,
+                    amount: true,
+                    paymentMethod: true,
+                    paymentDate: true,
+                  },
                 },
               },
             },
           },
-        },
-      }),
-    ]);
+        }),
+      ]);
 
     const formattedData = sales.map((sale) => {
       const method = sale.payments?.[0]?.payment?.paymentMethod || "-";
@@ -2435,6 +2543,7 @@ export class ReportsService {
         taxAmount: this.toNumber(sale.taxTotal),
         discount: this.toNumber(sale.discountTotal),
         grandTotal,
+        returnedAmount: this.sumReturns(sale.returns),
         paidAmount: paid,
         dueAmount: due,
         paymentMethod: method,
@@ -2451,6 +2560,7 @@ export class ReportsService {
         totalTax: this.toNumber(aggregate._sum.taxTotal),
         totalDiscount: this.toNumber(aggregate._sum.discountTotal),
         totalGrandTotal: this.toNumber(aggregate._sum.grandTotal),
+        totalReturned: this.toNumber(returned._sum.totalAmount),
         totalPaid: this.toNumber(aggregate._sum.paid),
         totalDue: this.toNumber(aggregate._sum.due),
       },
@@ -2679,6 +2789,10 @@ export class ReportsService {
           select: {
             saleDate: true,
             grandTotal: true,
+            returns: {
+              where: { deletedAt: null },
+              select: { totalAmount: true },
+            },
           },
         }),
         this.profitRows(salesWhere),
@@ -2702,6 +2816,10 @@ export class ReportsService {
           select: {
             purchaseDate: true,
             grandTotal: true,
+            returns: {
+              where: { deletedAt: null },
+              select: { totalAmount: true },
+            },
           },
         }),
         this.prisma.expense.findMany({
@@ -2745,7 +2863,9 @@ export class ReportsService {
         monthIndex: idx,
         month: `${mName} ${targetYear}`,
         sales: 0,
+        salesReturned: 0,
         purchases: 0,
+        purchasesReturned: 0,
         expenses: 0,
         otherIncome: 0,
         grossProfit: 0,
@@ -2758,6 +2878,8 @@ export class ReportsService {
       const mIdx = d.getMonth();
       if (monthsData[mIdx]) {
         monthsData[mIdx].sales += this.toNumber(s.grandTotal);
+        // In the month of the bill, as in the net profit
+        monthsData[mIdx].salesReturned += this.sumReturns(s.returns);
         monthsData[mIdx].orders++;
       }
     });
@@ -2771,6 +2893,7 @@ export class ReportsService {
       const mIdx = d.getMonth();
       if (monthsData[mIdx]) {
         monthsData[mIdx].purchases += this.toNumber(p.grandTotal);
+        monthsData[mIdx].purchasesReturned += this.sumReturns(p.returns);
       }
     });
 
@@ -2794,13 +2917,18 @@ export class ReportsService {
       const grossProfit = Number(m.grossProfit.toFixed(2));
       const otherIncome = Number(m.otherIncome.toFixed(2));
       const netProfit = Number((grossProfit + otherIncome - expVal).toFixed(2));
+      const salesReturned = Number(m.salesReturned.toFixed(2));
+      // The net profit is without returns, so the sales it is measured on are too
+      const netSales = salesVal - salesReturned;
       const margin =
-        salesVal > 0 ? Number(((netProfit / salesVal) * 100).toFixed(1)) : 0;
+        netSales > 0 ? Number(((netProfit / netSales) * 100).toFixed(1)) : 0;
 
       return {
         month: m.month,
         sales: salesVal,
+        salesReturned,
         purchases: purVal,
+        purchasesReturned: Number(m.purchasesReturned.toFixed(2)),
         expenses: expVal,
         otherIncome,
         grossProfit,
@@ -2824,16 +2952,24 @@ export class ReportsService {
       months.reduce((sum, m) => sum + m.netProfit, 0).toFixed(2),
     );
     const totalOrders = months.reduce((sum, m) => sum + m.orders, 0);
+    const totalSalesReturned = Number(
+      months.reduce((sum, m) => sum + m.salesReturned, 0).toFixed(2),
+    );
+    const totalNetSales = totalTurnover - totalSalesReturned;
     const avgNetMargin =
-      totalTurnover > 0
-        ? Number(((totalNetProfit / totalTurnover) * 100).toFixed(1))
+      totalNetSales > 0
+        ? Number(((totalNetProfit / totalNetSales) * 100).toFixed(1))
         : 0;
 
     return {
       summary: {
         year: targetYear,
         totalTurnover,
+        totalSalesReturned,
         totalPurchases,
+        totalPurchasesReturned: Number(
+          months.reduce((sum, m) => sum + m.purchasesReturned, 0).toFixed(2),
+        ),
         totalExpenses,
         totalNetProfit,
         totalOrders,
