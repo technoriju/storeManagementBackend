@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
 } from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateSaleReturnDto } from "./dto/create-sale-return.dto";
@@ -231,6 +232,11 @@ export class SaleReturnsService {
           where: { clientRequestId, deletedAt: null },
         });
         if (winner) return this.findOne(winner.id);
+        if (String(err?.meta?.target ?? "").includes("returnNumber")) {
+          throw new ConflictException(
+            `Return number ${returnNumber} already exists`,
+          );
+        }
       }
       throw err;
     }

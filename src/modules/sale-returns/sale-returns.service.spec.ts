@@ -1,5 +1,9 @@
 import { Test } from "@nestjs/testing";
-import { BadRequestException, NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from "@nestjs/common";
 import { SaleReturnsService } from "./sale-returns.service";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 
@@ -130,6 +134,20 @@ describe("SaleReturnsService - stock integrity", () => {
     await expect(service.create(dto(1))).rejects.toBeInstanceOf(
       BadRequestException,
     );
+  });
+
+  it("refuses a return number that another device already used", async () => {
+    arrangeSale();
+    prisma.saleReturn.findFirst.mockResolvedValue(null);
+    prisma.$transaction.mockRejectedValue(
+      Object.assign(new Error("Unique constraint failed"), {
+        code: "P2002",
+        meta: { target: "SaleReturn_returnNumber_key" },
+      }),
+    );
+    await expect(
+      service.create({ ...dto(1), returnNumber: "SR-1", clientRequestId: "b" }),
+    ).rejects.toBeInstanceOf(ConflictException);
   });
 
   it("a full return of a discounted bill cannot credit more than the bill", async () => {
