@@ -300,6 +300,7 @@ export class InventoryService {
             unitId: product.baseUnitId,
             unitQuantity: qtyToAdd,
             baseQuantity: qtyToAdd,
+            unitCost: Number(dto.unitCost) > 0 ? Number(dto.unitCost) : null,
             status: "ACTIVE",
           },
         });

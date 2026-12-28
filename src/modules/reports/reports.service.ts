@@ -4,6 +4,7 @@ import {
   POSTED_STATUS_VALUES,
   stockUnitCost,
 } from "../inventory/stock-ledger.helper";
+import { stockOnDay } from "../inventory/stock-on-day.helper";
 import {
   financialYearLabel,
   financialYearOf,
@@ -66,6 +67,74 @@ export class ReportsService {
         .reduce((sum, r) => sum + this.toNumber(r.totalAmount), 0)
         .toFixed(2),
     );
+  }
+
+  /** What was open with one customer or supplier before the first day of a statement. */
+  private async balanceBefore(
+    party: "customer" | "supplier",
+    id: number,
+    startDate?: string,
+  ): Promise<number> {
+    const start = this.parseDateRange(startDate)?.gte;
+    if (!start) return 0;
+    const before = { lt: start };
+    const live = { deletedAt: null };
+    const posted = { ...live, status: { in: POSTED_STATUS_VALUES } };
+    const _sum = { totalAmount: true } as const;
+    const [bills, returns, payments] = await Promise.all([
+      party === "customer"
+        ? this.prisma.sale.aggregate({
+            where: { ...posted, customerId: id, saleDate: before },
+            _sum: { grandTotal: true },
+          })
+        : this.prisma.purchase.aggregate({
+            where: { ...posted, supplierId: id, purchaseDate: before },
+            _sum: { grandTotal: true },
+          }),
+      party === "customer"
+        ? this.prisma.saleReturn.aggregate({
+            where: {
+              ...live,
+              returnDate: before,
+              sale: { ...posted, customerId: id },
+            },
+            _sum,
+          })
+        : this.prisma.purchaseReturn.aggregate({
+            where: {
+              ...live,
+              returnDate: before,
+              purchase: { ...posted, supplierId: id },
+            },
+            _sum,
+          }),
+      this.prisma.payment.groupBy({
+        by: ["type"],
+        where: { ...live, [`${party}Id`]: id, paymentDate: before },
+        _sum: { amount: true },
+      }),
+    ]);
+    // Money from a customer and money to a supplier lower what is open
+    const paid = payments.reduce(
+      (sum, p) =>
+        sum +
+        this.toNumber(p._sum.amount) *
+          (this.isMoneyIn(p.type) === (party === "customer") ? 1 : -1),
+      0,
+    );
+    return Number(
+      (
+        this.toNumber(bills._sum.grandTotal) -
+        this.toNumber(returns._sum.totalAmount) -
+        paid
+      ).toFixed(2),
+    );
+  }
+
+  /** End of the period when it is over: reports of today's state then show that day. */
+  private pastDay(endDate?: string): Date | null {
+    const end = this.parseDateRange(undefined, endDate)?.lte;
+    return end && end < new Date() ? end : null;
   }
 
   private isMoneyIn(type?: string | null): boolean {
@@ -322,26 +391,60 @@ export class ReportsService {
   // ==========================================
   // 3. PROFIT REPORT
   // ==========================================
-  /** Revenue without tax, cost of goods and gross profit of each sale, net of returns. */
-  private async profitRows(salesWhere: any) {
-    const allSales = await this.prisma.sale.findMany({
-      where: salesWhere,
-      orderBy: { saleDate: "desc" },
-      include: {
-        customer: { select: { name: true } },
-        items: {
-          where: { deletedAt: null },
-          include: {
-            productUnit: true,
-            product: { include: { prices: true } },
+  /**
+   * Revenue without tax, cost of goods and gross profit of each sale, and a row that takes them back
+   * for each return. A return counts on the day of the return, so a closed year stays as it was.
+   */
+  private async profitRows(billWhere: any, dateRange?: any) {
+    // Only what is used: a year of a busy shop has many thousand lines
+    const select = {
+      id: true,
+      invoiceNumber: true,
+      saleDate: true,
+      grandTotal: true,
+      taxTotal: true,
+      customer: { select: { name: true } },
+      items: {
+        where: { deletedAt: null as Date | null },
+        select: {
+          productId: true,
+          quantity: true,
+          unitPrice: true,
+          costAmount: true,
+          baseQuantity: true,
+          unitType: true,
+          conversionRate: true,
+          productUnit: { select: { conversionFactor: true } },
+          product: {
+            select: {
+              averageCost: true,
+              purchasePrice: true,
+              prices: { select: { priceType: true, price: true } },
+            },
           },
         },
-        returns: {
-          where: { deletedAt: null },
-          include: { items: { where: { deletedAt: null } } },
-        },
       },
-    });
+    };
+    const [allSales, allReturns] = await Promise.all([
+      this.prisma.sale.findMany({
+        where: { ...billWhere, ...(dateRange && { saleDate: dateRange }) },
+        orderBy: { saleDate: "desc" },
+        select,
+      }),
+      this.prisma.saleReturn.findMany({
+        where: {
+          deletedAt: null,
+          sale: billWhere,
+          ...(dateRange && { returnDate: dateRange }),
+        },
+        orderBy: { returnDate: "desc" },
+        include: {
+          items: { where: { deletedAt: null } },
+          // The goods come back at the cost they were sold with
+          sale: { select },
+        },
+      }),
+    ]);
 
     // Legacy estimate for lines sold before cost was stored on the line
     const estimateLineCost = (item: any): number => {
@@ -366,56 +469,78 @@ export class ReportsService {
         ? Number(item.costAmount)
         : estimateLineCost(item);
 
-    let estimatedLines = 0;
-    const rows = allSales.map((sale: any) => {
-      // Revenue excludes tax collected for the government
-      const gross = this.toNumber(sale.grandTotal);
-      const tax = this.toNumber(sale.taxTotal);
-      let cost = 0;
-      const costPerBase = new Map<string, { cost: number; base: number }>();
-      for (const item of sale.items) {
-        if (item.costAmount === null || item.costAmount === undefined)
-          estimatedLines++;
-        const c = lineCost(item);
-        cost += c;
-        const k = item.productId.toString();
-        const e = costPerBase.get(k) || { cost: 0, base: 0 };
-        e.cost += c;
-        e.base += lineBaseQuantity(item);
-        costPerBase.set(k, e);
-      }
-
-      // Returns reduce both revenue (net of their tax) and cost of goods
-      let returnedRevenue = 0;
-      let returnedCost = 0;
-      for (const r of sale.returns || []) {
-        returnedRevenue +=
-          this.toNumber(r.totalAmount) - this.toNumber(r.taxTotal);
-        for (const ri of r.items || []) {
-          const e = costPerBase.get(ri.productId.toString());
-          if (e && e.base > 0)
-            returnedCost += (e.cost / e.base) * lineBaseQuantity(ri);
-        }
-      }
-
-      const revenue = Number((gross - tax - returnedRevenue).toFixed(2));
-      const estimatedCost = Number((cost - returnedCost).toFixed(2));
+    const row = (
+      sale: any,
+      date: Date,
+      amounts: { revenue: number; cost: number; tax: number; returns: number },
+    ) => {
+      const revenue = Number(amounts.revenue.toFixed(2));
+      const estimatedCost = Number(amounts.cost.toFixed(2));
       const grossProfit = Number((revenue - estimatedCost).toFixed(2));
       return {
         id: sale.id,
         invoiceNumber: sale.invoiceNumber,
-        saleDate: sale.saleDate,
+        date,
         customerName: sale.customer?.name || "Walk-in",
         revenue,
-        taxCollected: tax,
-        returns: Number(returnedRevenue.toFixed(2)),
+        taxCollected: amounts.tax,
+        returns: Number(amounts.returns.toFixed(2)),
         estimatedCost,
         grossProfit,
         profitMargin:
           revenue > 0 ? Number(((grossProfit / revenue) * 100).toFixed(2)) : 0,
       };
+    };
+
+    let estimatedLines = 0;
+    const saleRows = allSales.map((sale: any) => {
+      let cost = 0;
+      for (const item of sale.items) {
+        if (item.costAmount === null || item.costAmount === undefined)
+          estimatedLines++;
+        cost += lineCost(item);
+      }
+      // Revenue excludes tax collected for the government
+      const tax = this.toNumber(sale.taxTotal);
+      const revenue = this.toNumber(sale.grandTotal) - tax;
+      return row(sale, sale.saleDate, { revenue, cost, tax, returns: 0 });
     });
+
+    // Returns reduce both revenue (net of their tax) and cost of goods
+    const returnRows = allReturns.map((r: any) => {
+      const returns = this.toNumber(r.totalAmount) - this.toNumber(r.taxTotal);
+      const cost = r.items.reduce(
+        (sum: number, item: any) =>
+          sum + this.returnedCost(item, r.sale.items, lineCost),
+        0,
+      );
+      return row(r.sale, r.returnDate, {
+        revenue: -returns,
+        cost: -cost,
+        tax: 0,
+        returns,
+      });
+    });
+
+    const rows = [...saleRows, ...returnRows].sort(
+      (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime(),
+    );
     return { rows, estimatedLines };
+  }
+
+  /** Cost of a returned line: what the same product cost on its bill. */
+  private returnedCost(
+    returned: any,
+    billItems: any[],
+    lineCost: (item: any) => number,
+  ): number {
+    const sold = billItems.filter(
+      (i) => i.productId.toString() === returned.productId.toString(),
+    );
+    const base = sold.reduce((sum, i) => sum + lineBaseQuantity(i), 0);
+    if (!(base > 0)) return 0;
+    const cost = sold.reduce((sum, i) => sum + lineCost(i), 0);
+    return (cost / base) * lineBaseQuantity(returned);
   }
 
   async getProfitReport(filters: ReportFiltersDto) {
@@ -426,10 +551,9 @@ export class ReportsService {
     const dateRange = this.parseDateRange(filters.startDate, filters.endDate);
 
     // Only posted sales are revenue (audit RPT-01 / SAL-08)
-    const salesWhere: any = {
+    const billWhere: any = {
       deletedAt: null,
       status: { in: POSTED_STATUS_VALUES },
-      ...(dateRange && { saleDate: dateRange }),
       ...(filters.branchId && { branchId: filters.branchId }),
       ...(filters.warehouseId && { warehouseId: filters.warehouseId }),
     };
@@ -442,7 +566,7 @@ export class ReportsService {
 
     const [{ rows, estimatedLines }, expensesAgg, incomesAgg] =
       await Promise.all([
-        this.profitRows(salesWhere),
+        this.profitRows(billWhere, dateRange),
         this.prisma.expense.aggregate({
           where: expenseWhere,
           _sum: { amount: true },
@@ -504,39 +628,16 @@ export class ReportsService {
     };
   }
 
-  // ==========================================
-  // 4. STOCK REPORT
-  // ==========================================
-  async getStockReport(filters: ReportFiltersDto) {
-    const { page, limit, skip } = this.getPagination(
-      filters.page,
-      filters.limit,
-    );
-
-    const productWhere: any = {
-      deletedAt: null,
-      isActive: true,
-      ...(filters.productId && { id: filters.productId }),
-      ...(filters.categoryId && { categoryId: filters.categoryId }),
-      ...(filters.brandId && { brandId: filters.brandId }),
-      ...(filters.search && {
-        OR: [
-          { name: { contains: filters.search } },
-          { sku: { contains: filters.search } },
-          { productCode: { contains: filters.search } },
-        ],
-      }),
-    };
+  /** Stock balances as they are now, one page of them with all product details. */
+  private async stockRowsOfNow(
+    filters: ReportFiltersDto,
+    productWhere: any,
+    productInclude: any,
+    { skip, limit }: { skip: number; limit: number },
+  ) {
     const where: any = {
       ...(filters.warehouseId && { warehouseId: filters.warehouseId }),
       product: productWhere,
-    };
-    const productInclude = {
-      category: { select: { id: true, name: true } },
-      brand: { select: { id: true, name: true } },
-      baseUnit: { select: { id: true, name: true, shortName: true } },
-      subUnit: { select: { id: true, name: true, multiplier: true } },
-      prices: true,
     };
     // Products that never had any stock: listed last with quantity 0
     const neverStockedWhere = { ...productWhere, stockBalances: { none: {} } };
@@ -588,7 +689,7 @@ export class ReportsService {
             include: productInclude,
           })
         : [];
-    const rows = [
+    const rows: any[] = [
       ...balances,
       ...neverStocked.map((product) => ({
         id: -product.id,
@@ -598,6 +699,121 @@ export class ReportsService {
         product,
       })),
     ];
+
+    return {
+      rows,
+      allRows,
+      totalRecords,
+      totalQuantity: this.toNumber(aggregate._sum.quantity, 4),
+      neverStockedCount,
+    };
+  }
+
+  /** The same for the end of a past day: quantity and average cost come from the entries up to then. */
+  private async stockRowsOfDay(
+    day: Date,
+    filters: ReportFiltersDto,
+    productWhere: any,
+    productInclude: any,
+    { skip, limit }: { skip: number; limit: number },
+  ) {
+    const [stock, products, warehouses] = await Promise.all([
+      stockOnDay(this.prisma, day),
+      this.prisma.product.findMany({
+        where: {
+          ...productWhere,
+          // A product that was deleted later was still in the shop
+          deletedAt: undefined,
+          AND: [{ OR: [{ deletedAt: null }, { deletedAt: { gt: day } }] }],
+        },
+        include: productInclude,
+      }),
+      this.prisma.warehouse.findMany({ select: { id: true, name: true } }),
+    ]);
+    const nameOf = new Map(warehouses.map((w) => [w.id, w.name]));
+    const allRows: any[] = products.flatMap((product: any) => {
+      const own = stock.get(String(product.id));
+      return [...(own?.quantity || [])]
+        .filter(
+          ([warehouseId, quantity]) =>
+            quantity !== 0 &&
+            (!filters.warehouseId ||
+              warehouseId === Number(filters.warehouseId)),
+        )
+        .map(([warehouseId, quantity]) => ({
+          id: `${product.id}-${warehouseId}`,
+          productId: product.id,
+          quantity,
+          warehouse: { name: nameOf.get(warehouseId) || "" },
+          product: {
+            ...product,
+            averageCost: own.unitCost,
+            purchasePrice: null,
+          },
+        }));
+    });
+    const direction = filters.sortOrder === "asc" ? 1 : -1;
+    allRows.sort((a, b) => direction * (a.quantity - b.quantity));
+    return {
+      rows: allRows.slice(skip, skip + limit),
+      allRows,
+      totalRecords: allRows.length,
+      totalQuantity: this.toNumber(
+        allRows.reduce((sum, r) => sum + r.quantity, 0),
+        4,
+      ),
+      neverStockedCount: 0,
+    };
+  }
+
+  // ==========================================
+  // 4. STOCK REPORT
+  // ==========================================
+  async getStockReport(filters: ReportFiltersDto) {
+    const { page, limit, skip } = this.getPagination(
+      filters.page,
+      filters.limit,
+    );
+
+    const productWhere: any = {
+      deletedAt: null,
+      isActive: true,
+      ...(filters.productId && { id: filters.productId }),
+      ...(filters.categoryId && { categoryId: filters.categoryId }),
+      ...(filters.brandId && { brandId: filters.brandId }),
+      ...(filters.search && {
+        OR: [
+          { name: { contains: filters.search } },
+          { sku: { contains: filters.search } },
+          { productCode: { contains: filters.search } },
+        ],
+      }),
+    };
+    const productInclude = {
+      category: { select: { id: true, name: true } },
+      brand: { select: { id: true, name: true } },
+      baseUnit: { select: { id: true, name: true, shortName: true } },
+      subUnit: { select: { id: true, name: true, multiplier: true } },
+      prices: true,
+    };
+    // A period that is over shows the stock at its end, any other the stock of now
+    const day = this.pastDay(filters.endDate);
+    const paging = { skip, limit };
+    const { rows, allRows, totalRecords, totalQuantity, neverStockedCount } =
+      day
+        ? await this.stockRowsOfDay(
+            day,
+            filters,
+            productWhere,
+            productInclude,
+            paging,
+          )
+        : await this.stockRowsOfNow(
+            filters,
+            productWhere,
+            productInclude,
+            paging,
+          );
 
     const unitCostOf = (product: any) =>
       this.toNumber(
@@ -673,7 +889,7 @@ export class ReportsService {
     return {
       summary: {
         totalRecords,
-        totalQuantity: this.toNumber(aggregate._sum.quantity, 4),
+        totalQuantity,
         estimatedStockValue: Number(estimatedStockValue.toFixed(2)),
         lowStockCount,
       },
@@ -850,6 +1066,13 @@ export class ReportsService {
         sale: { select: { customerId: true, invoiceNumber: true } },
       },
     });
+    const openBefore = filters.customerId
+      ? await this.balanceBefore(
+          "customer",
+          Number(filters.customerId),
+          filters.startDate,
+        )
+      : 0;
     const returnsOf = new Map<string, typeof returns>();
     for (const r of returns) {
       const key = String(r.sale.customerId);
@@ -909,6 +1132,10 @@ export class ReportsService {
         // The single documents, for the statement of one customer
         ...(filters.customerId && {
           openingBalance: this.toNumber(customer.openingBalance),
+          // First line of the statement: everything before the first day of the period
+          balanceBefore: this.toNumber(
+            this.toNumber(customer.openingBalance) + openBefore,
+          ),
           createdAt: customer.createdAt,
           returns: partyReturns.map((r) => ({
             id: r.id,
@@ -1015,6 +1242,13 @@ export class ReportsService {
         purchase: { select: { supplierId: true, invoiceNumber: true } },
       },
     });
+    const openBefore = filters.supplierId
+      ? await this.balanceBefore(
+          "supplier",
+          Number(filters.supplierId),
+          filters.startDate,
+        )
+      : 0;
     const returnsOf = new Map<string, typeof returns>();
     for (const r of returns) {
       const key = String(r.purchase.supplierId);
@@ -1074,6 +1308,10 @@ export class ReportsService {
         // The single documents, for the statement of one supplier
         ...(filters.supplierId && {
           openingBalance: this.toNumber(supplier.openingBalance),
+          // First line of the statement: everything before the first day of the period
+          balanceBefore: this.toNumber(
+            this.toNumber(supplier.openingBalance) + openBefore,
+          ),
           createdAt: supplier.createdAt,
           returns: partyReturns.map((r) => ({
             id: r.id,
@@ -2047,11 +2285,14 @@ export class ReportsService {
   // ==========================================
   // 15. BALANCE SHEET REPORT
   // ==========================================
-  /** Same ledgers as the trial balance up to the end date, plus the goods in stock today. */
+  /** Same ledgers as the trial balance up to the end date, plus the goods in stock on that day. */
   async getBalanceSheetReport(filters: ReportFiltersDto) {
     const [ledger, stock] = await Promise.all([
       this.getTrialBalance({ ...filters, startDate: undefined }),
-      this.getStockReport({ limit: 1 } as ReportFiltersDto),
+      this.getStockReport({
+        limit: 1,
+        endDate: filters.endDate,
+      } as ReportFiltersDto),
     ]);
     const round = (n: number) => Number(n.toFixed(2));
     // Debit balance is plus, credit balance is minus
@@ -2596,10 +2837,9 @@ export class ReportsService {
     );
     const dateRange = this.parseDateRange(filters.startDate, filters.endDate);
 
-    const saleWhere: any = {
+    const billWhere: any = {
       deletedAt: null,
       status: { in: POSTED_STATUS_VALUES },
-      ...(dateRange && { saleDate: dateRange }),
       ...(filters.branchId && { branchId: filters.branchId }),
       ...(filters.warehouseId && { warehouseId: filters.warehouseId }),
     };
@@ -2618,6 +2858,12 @@ export class ReportsService {
       }),
     };
 
+    const soldLine = {
+      productUnit: true,
+      product: {
+        select: { averageCost: true, purchasePrice: true, prices: true },
+      },
+    };
     const [totalProducts, products, soldItems, returns] = await Promise.all([
       this.prisma.product.count({ where: productWhere }),
       this.prisma.product.findMany({
@@ -2638,21 +2884,34 @@ export class ReportsService {
         },
       }),
       this.prisma.saleItem.findMany({
-        where: { deletedAt: null, sale: saleWhere, product: productWhere },
-        include: {
-          productUnit: true,
-          product: {
-            select: { averageCost: true, purchasePrice: true, prices: true },
-          },
+        where: {
+          deletedAt: null,
+          sale: { ...billWhere, ...(dateRange && { saleDate: dateRange }) },
+          product: productWhere,
         },
+        include: soldLine,
       }),
       this.prisma.saleReturnItem.findMany({
         where: {
           deletedAt: null,
           product: productWhere,
-          saleReturn: { deletedAt: null, sale: saleWhere },
+          saleReturn: {
+            deletedAt: null,
+            sale: billWhere,
+            ...(dateRange && { returnDate: dateRange }),
+          },
         },
-        include: { saleReturn: { select: { saleId: true } } },
+        include: {
+          saleReturn: {
+            select: {
+              sale: {
+                select: {
+                  items: { where: { deletedAt: null }, include: soldLine },
+                },
+              },
+            },
+          },
+        },
       }),
     ]);
 
@@ -2664,12 +2923,16 @@ export class ReportsService {
           0,
       );
 
-    // Same rule as the profit report: without tax, less returns, cost as stored at the time of sale
+    // Same rule as the profit report: without tax, less returns on the day of the return, cost as
+    // stored at the time of sale. Today's cost only for older lines without a stored one
+    const lineCost = (item: any): number =>
+      item.costAmount !== null && item.costAmount !== undefined
+        ? Number(item.costAmount)
+        : lineBaseQuantity(item) * unitCostOf(item.product);
     const totals = new Map<
       string,
       { units: number; revenue: number; cost: number }
     >();
-    const perBill = new Map<string, { cost: number; base: number }>();
     const add = (id: bigint, units: number, revenue: number, cost: number) => {
       const e = totals.get(id.toString()) || { units: 0, revenue: 0, cost: 0 };
       e.units += units;
@@ -2678,32 +2941,19 @@ export class ReportsService {
       totals.set(id.toString(), e);
     };
     for (const item of soldItems) {
-      const base = lineBaseQuantity(item);
-      // Today's cost only for older lines without a stored one
-      const cost =
-        item.costAmount !== null && item.costAmount !== undefined
-          ? Number(item.costAmount)
-          : base * unitCostOf(item.product);
       add(
         item.productId,
-        base,
+        lineBaseQuantity(item),
         this.toNumber(item.total) - this.toNumber(item.taxAmount),
-        cost,
+        lineCost(item),
       );
-      const key = `${item.saleId}:${item.productId}`;
-      const bill = perBill.get(key) || { cost: 0, base: 0 };
-      bill.cost += cost;
-      bill.base += base;
-      perBill.set(key, bill);
     }
     for (const item of returns) {
-      const base = lineBaseQuantity(item);
-      const bill = perBill.get(`${item.saleReturn.saleId}:${item.productId}`);
       add(
         item.productId,
-        -base,
+        -lineBaseQuantity(item),
         -(this.toNumber(item.total) - this.toNumber(item.taxAmount)),
-        bill && bill.base > 0 ? -(bill.cost / bill.base) * base : 0,
+        -this.returnedCost(item, item.saleReturn.sale.items, lineCost),
       );
     }
 
@@ -2789,72 +3039,76 @@ export class ReportsService {
     const { gte: startOfYear, lte: endOfYear } = financialYearRange(targetYear);
     const monthIndex = (date: Date) => (new Date(date).getMonth() + 9) % 12;
 
-    const salesWhere: any = {
+    const inYear = { gte: startOfYear, lte: endOfYear };
+    const billWhere: any = {
       deletedAt: null,
       status: { in: POSTED_STATUS_VALUES },
-      saleDate: { gte: startOfYear, lte: endOfYear },
       ...(filters.branchId && { branchId: filters.branchId }),
     };
-    const [sales, profits, lastYear, purchases, expenses, incomes] =
-      await Promise.all([
-        this.prisma.sale.findMany({
-          where: salesWhere,
-          select: {
-            saleDate: true,
-            grandTotal: true,
-            returns: {
-              where: { deletedAt: null },
-              select: { totalAmount: true },
-            },
+    // On the day of the return, as in the net profit
+    const returnedInYear = { deletedAt: null, returnDate: inYear };
+    const [
+      sales,
+      saleReturns,
+      profits,
+      lastYear,
+      purchases,
+      purchaseReturns,
+      expenses,
+      incomes,
+    ] = await Promise.all([
+      this.prisma.sale.findMany({
+        where: { ...billWhere, saleDate: inYear },
+        select: { saleDate: true, grandTotal: true },
+      }),
+      this.prisma.saleReturn.findMany({
+        where: { ...returnedInYear, sale: billWhere },
+        select: { returnDate: true, totalAmount: true },
+      }),
+      this.profitRows(billWhere, inYear),
+      this.prisma.sale.aggregate({
+        where: {
+          ...billWhere,
+          saleDate: {
+            gte: financialYearRange(targetYear - 1).gte,
+            lt: startOfYear,
           },
-        }),
-        this.profitRows(salesWhere),
-        this.prisma.sale.aggregate({
-          where: {
-            ...salesWhere,
-            saleDate: {
-              gte: financialYearRange(targetYear - 1).gte,
-              lt: startOfYear,
-            },
-          },
-          _sum: { grandTotal: true },
-        }),
-        this.prisma.purchase.findMany({
-          where: {
-            deletedAt: null,
-            status: { in: POSTED_STATUS_VALUES },
-            purchaseDate: { gte: startOfYear, lte: endOfYear },
-            ...(filters.branchId && { branchId: filters.branchId }),
-          },
-          select: {
-            purchaseDate: true,
-            grandTotal: true,
-            returns: {
-              where: { deletedAt: null },
-              select: { totalAmount: true },
-            },
-          },
-        }),
-        this.prisma.expense.findMany({
-          where: {
-            deletedAt: null,
-            expenseDate: { gte: startOfYear, lte: endOfYear },
-            ...(filters.branchId && { branchId: filters.branchId }),
-          },
-          select: {
-            expenseDate: true,
-            amount: true,
-          },
-        }),
-        this.prisma.income.findMany({
-          where: {
-            deletedAt: null,
-            incomeDate: { gte: startOfYear, lte: endOfYear },
-            ...(filters.branchId && { branchId: filters.branchId }),
-          },
-          select: { incomeDate: true, amount: true },
-        }),
-      ]);
+        },
+        _sum: { grandTotal: true },
+      }),
+      this.prisma.purchase.findMany({
+        where: {
+          deletedAt: null,
+          status: { in: POSTED_STATUS_VALUES },
+          purchaseDate: inYear,
+          ...(filters.branchId && { branchId: filters.branchId }),
+        },
+        select: { purchaseDate: true, grandTotal: true },
+      }),
+      this.prisma.purchaseReturn.findMany({
+        where: { ...returnedInYear, purchase: billWhere },
+        select: { returnDate: true, totalAmount: true },
+      }),
+      this.prisma.expense.findMany({
+        where: {
+          deletedAt: null,
+          expenseDate: { gte: startOfYear, lte: endOfYear },
+          ...(filters.branchId && { branchId: filters.branchId }),
+        },
+        select: {
+          expenseDate: true,
+          amount: true,
+        },
+      }),
+      this.prisma.income.findMany({
+        where: {
+          deletedAt: null,
+          incomeDate: { gte: startOfYear, lte: endOfYear },
+          ...(filters.branchId && { branchId: filters.branchId }),
+        },
+        select: { incomeDate: true, amount: true },
+      }),
+    ]);
 
     const monthNames = [
       "Apr",
@@ -2890,22 +3144,31 @@ export class ReportsService {
       const mIdx = monthIndex(s.saleDate);
       if (monthsData[mIdx]) {
         monthsData[mIdx].sales += this.toNumber(s.grandTotal);
-        // In the month of the bill, as in the net profit
-        monthsData[mIdx].salesReturned += this.sumReturns(s.returns);
         monthsData[mIdx].orders++;
       }
     });
 
+    saleReturns.forEach((r) => {
+      monthsData[monthIndex(r.returnDate)].salesReturned += this.toNumber(
+        r.totalAmount,
+      );
+    });
+
     profits.rows.forEach((r) => {
-      monthsData[monthIndex(r.saleDate)].grossProfit += r.grossProfit;
+      monthsData[monthIndex(r.date)].grossProfit += r.grossProfit;
     });
 
     purchases.forEach((p) => {
       const mIdx = monthIndex(p.purchaseDate);
       if (monthsData[mIdx]) {
         monthsData[mIdx].purchases += this.toNumber(p.grandTotal);
-        monthsData[mIdx].purchasesReturned += this.sumReturns(p.returns);
       }
+    });
+
+    purchaseReturns.forEach((r) => {
+      monthsData[monthIndex(r.returnDate)].purchasesReturned += this.toNumber(
+        r.totalAmount,
+      );
     });
 
     expenses.forEach((e) => {

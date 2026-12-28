@@ -359,6 +359,58 @@ export function stockUnitCost(product: any): number | null {
     : null;
 }
 
+/** Weighted average after `baseQty` units came in at `unitCost`. Stock below zero counts as none. */
+export function averageAfterIn(
+  onHand: number,
+  oldAvg: number | null,
+  baseQty: number,
+  unitCost: number,
+): number {
+  const before = Math.max(0, onHand);
+  const newAvg =
+    oldAvg === null || before === 0
+      ? unitCost
+      : (before * oldAvg + baseQty * unitCost) / (before + baseQty);
+  return Number(newAvg.toFixed(4));
+}
+
+/** Weighted average after `baseQty` units that came in at `unitCost` were taken out again. */
+export function averageAfterOut(
+  onHand: number,
+  oldAvg: number,
+  baseQty: number,
+  unitCost: number,
+): number {
+  const before = Math.max(0, onHand);
+  const remaining = before - baseQty;
+  if (!(remaining > 0)) return oldAvg;
+  const newAvg = (before * oldAvg - baseQty * unitCost) / remaining;
+  if (!Number.isFinite(newAvg) || newAvg < 0) return oldAvg;
+  return Number(newAvg.toFixed(4));
+}
+
+/**
+ * Net cost per stock unit of each product on the original purchase:
+ * sum(total - tax) / sum(base qty). The same value receiveLine added to the
+ * weighted average, so a return takes out exactly what the purchase put in (audit RA-07).
+ */
+export function purchaseCostPerBase(lines: any[]): Map<string, number> {
+  const qty = new Map<string, number>();
+  const cost = new Map<string, number>();
+  for (const l of lines || []) {
+    const k = l.productId.toString();
+    qty.set(k, (qty.get(k) || 0) + lineBaseQuantity(l));
+    cost.set(
+      k,
+      (cost.get(k) || 0) +
+        Math.max(0, Number(l.total || 0) - Number(l.taxAmount || 0)),
+    );
+  }
+  const out = new Map<string, number>();
+  for (const [k, q] of qty) if (q > 0) out.set(k, (cost.get(k) || 0) / q);
+  return out;
+}
+
 /**
  * Weighted average cost per stock unit (audit PUR-02). Call BEFORE the stock-in is applied.
  * lineNetCost = line total excluding tax (what the goods cost), baseQty = stock units received.
@@ -378,22 +430,25 @@ export async function updateAverageCost(
   const balances = tx.stockBalance?.findMany
     ? await tx.stockBalance.findMany({ where: { productId } })
     : [];
-  const onHand = Math.max(
+  const onHand = (balances || []).reduce(
+    (s: number, b: any) => s + Number(b.quantity || 0),
     0,
-    (balances || []).reduce(
-      (s: number, b: any) => s + Number(b.quantity || 0),
-      0,
-    ),
   );
-  const unitCost = lineNetCost / baseQty;
   const oldAvg = stockUnitCost(product);
-  const newAvg =
-    oldAvg === null || onHand === 0
-      ? unitCost
-      : (onHand * oldAvg + baseQty * unitCost) / (onHand + baseQty);
+  // The first purchase: the cost of the stock before it is needed for the stock of a past day
+  const isFirst =
+    product?.averageCost === null || product?.averageCost === undefined;
   await tx.product.update({
     where: { id: productId },
-    data: { averageCost: Number(newAvg.toFixed(4)) },
+    data: {
+      averageCost: averageAfterIn(
+        onHand,
+        oldAvg,
+        baseQty,
+        lineNetCost / baseQty,
+      ),
+      ...(isFirst && oldAvg !== null ? { openingCost: oldAvg } : {}),
+    },
   });
 }
 
@@ -422,19 +477,14 @@ export async function reverseAverageCost(
   const balances = tx.stockBalance?.findMany
     ? await tx.stockBalance.findMany({ where: { productId } })
     : [];
-  const onHand = Math.max(
+  const onHand = (balances || []).reduce(
+    (s: number, b: any) => s + Number(b.quantity || 0),
     0,
-    (balances || []).reduce(
-      (s: number, b: any) => s + Number(b.quantity || 0),
-      0,
-    ),
   );
-  const remaining = onHand - baseQty;
-  if (!(remaining > 0)) return;
-  const newAvg = (onHand * oldAvg - baseQty * unitCost) / remaining;
-  if (!Number.isFinite(newAvg) || newAvg < 0) return;
+  const newAvg = averageAfterOut(onHand, oldAvg, baseQty, unitCost);
+  if (newAvg === oldAvg) return;
   await tx.product.update({
     where: { id: productId },
-    data: { averageCost: Number(newAvg.toFixed(4)) },
+    data: { averageCost: newAvg },
   });
 }

@@ -240,6 +240,37 @@ export function resolveEditedCash(o: {
   return Math.max(0, money(paid - covered));
 }
 
+const sameDay = (a: Date, b: Date) => a.toDateString() === b.toDateString();
+
+/**
+ * Money taken or given back with a bill or return counts on the day of that document, also when it
+ * is typed or synced later. A document of today keeps the time of entry.
+ */
+export function moneyDate(documentDate?: Date | string | null): Date {
+  const now = new Date();
+  const date = documentDate ? new Date(documentDate) : now;
+  return sameDay(date, now) ? now : date;
+}
+
+/** A bill got another date: the cash taken with it goes along, money paid on another day stays. */
+export async function moveBillMoney(
+  tx: any,
+  payments: DocumentPayments,
+  from: Date,
+  to?: Date,
+) {
+  if (!to || sameDay(from, to)) return;
+  for (const { payment } of payments.own) {
+    if (!payment.paymentDate || !sameDay(payment.paymentDate, from)) continue;
+    await assertYearOpen(tx, from, to);
+    payment.paymentDate = moneyDate(to);
+    await tx.payment.update({
+      where: { id: payment.id },
+      data: { paymentDate: payment.paymentDate, updatedAt: new Date() },
+    });
+  }
+}
+
 export interface SettleOptions {
   doc: { id: bigint; invoiceNumber: string; createdAt?: Date | null };
   payments: DocumentPayments;

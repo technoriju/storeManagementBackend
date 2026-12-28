@@ -338,7 +338,7 @@ export class ReportsController {
         title = "Profit_Report";
         columns = [
           { header: "Invoice #", key: "invoiceNumber", width: 18 },
-          { header: "Date", key: "saleDate", width: 22 },
+          { header: "Date", key: "date", width: 22 },
           { header: "Customer", key: "customerName", width: 25 },
           { header: "Revenue", key: "revenue", width: 16 },
           { header: "Cost (COGS)", key: "estimatedCost", width: 16 },

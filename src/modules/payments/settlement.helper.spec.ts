@@ -3,6 +3,8 @@ import { recalculateSupplierBalance } from "../suppliers/suppliers.service";
 import { derivePaymentState } from "../../common/money/document-totals";
 import { PartyKind } from "./allocation.helper";
 import {
+  moneyDate,
+  moveBillMoney,
   cashOf,
   loadDocumentPayments,
   payFromFreeCredit,
@@ -464,4 +466,39 @@ describe("a supplier uses the same bill number again next year", () => {
       expect(await db.balance()).toBe(1200);
     },
   );
+});
+
+describe("the day of money that comes with a bill (HT-28)", () => {
+  beforeAll(() =>
+    jest.useFakeTimers({ now: new Date(2026, 3, 2, 11, 30), doNotFake: [] }),
+  );
+  afterAll(() => jest.useRealTimers());
+
+  it("a late bill gives its own day, a bill of today the time of entry", () => {
+    const march = new Date(2026, 2, 30, 17, 30);
+    expect(moneyDate(march)).toEqual(march);
+    expect(moneyDate(new Date(2026, 3, 2, 5, 30))).toEqual(new Date());
+    expect(moneyDate(undefined)).toEqual(new Date());
+  });
+
+  it("another bill date takes along the cash of that day only", async () => {
+    const today = new Date(2026, 3, 2, 9);
+    const march = new Date(2026, 2, 30, 5, 30);
+    const update = jest.fn();
+    const tx = { payment: { update }, setting: { findFirst: jest.fn() } };
+    const payments: any = {
+      own: [
+        { payment: { id: 1n, paymentDate: today }, link: null },
+        { payment: { id: 2n, paymentDate: new Date(2026, 2, 31) }, link: null },
+      ],
+      others: [{ payment: { id: 3n, paymentDate: today } }],
+    };
+    await moveBillMoney(tx, payments, today, undefined);
+    await moveBillMoney(tx, payments, today, new Date(2026, 3, 2, 17));
+    expect(update).not.toHaveBeenCalled();
+    await moveBillMoney(tx, payments, today, march);
+    expect(
+      update.mock.calls.map(([a]) => [a.where.id, a.data.paymentDate]),
+    ).toEqual([[1n, march]]);
+  });
 });

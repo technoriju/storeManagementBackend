@@ -318,6 +318,8 @@ model Product {
   purchasePrice  Decimal? @db.Decimal(12, 2)
   /// Weighted average cost per stock (small) unit, maintained from received purchases
   averageCost    Decimal? @db.Decimal(14, 4)
+  /// Cost of the stock from before the first purchase, kept when that purchase sets the average
+  openingCost    Decimal? @db.Decimal(14, 4)
   wholesalePrice Decimal? @db.Decimal(12, 2)
   retailPrice    Decimal? @db.Decimal(12, 2)
 
@@ -978,6 +980,8 @@ model StockTransaction {
   unitId       Int?
   unitQuantity Decimal @db.Decimal(12, 4)
   baseQuantity Decimal @db.Decimal(12, 4)
+  /// Cost of one stock unit that was typed in with the goods (Add Stock)
+  unitCost     Decimal? @db.Decimal(14, 4)
 
   status    String    @default("ACTIVE")
   createdAt DateTime  @default(now())
@@ -1060,6 +1064,19 @@ model Setting {
 // ==========================================
 // SYNC LOGIC & AUDIT
 // ==========================================
+
+/// Closing figures of a financial year, saved at the moment the owner closed it
+model YearClosing {
+  id        Int      @id @default(autoincrement())
+  /// Calendar year the financial year starts in
+  year      Int
+  /// JSON: rows of { group, item, amount }
+  figures   String   @db.LongText
+  userId    Int?
+  createdAt DateTime @default(now())
+
+  @@index([year])
+}
 
 model SyncQueue {
   id          BigInt  @id @default(autoincrement())

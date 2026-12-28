@@ -43,6 +43,8 @@ import {
 import { attachCashReceived } from "../payments/cash-received.helper";
 import {
   loadDocumentPayments,
+  moneyDate,
+  moveBillMoney,
   recordBalanceAdjustment,
   releaseOtherDocuments,
   renumberPayments,
@@ -335,6 +337,7 @@ export class SalesService {
           cash,
           advance: claimedAdvance > 0 ? advanceVal : undefined,
           paymentMethod,
+          paymentDate: moneyDate(sale.saleDate),
         });
         if (Math.abs(settledPaid - paidVal) > 0.001) {
           await tx.sale.update({
@@ -1097,6 +1100,7 @@ export class SalesService {
       if (billNo !== existing.invoiceNumber) {
         await renumberPayments(tx, "sale", existing, payments, partyId, billNo);
       }
+      await moveBillMoney(tx, payments, existing.saleDate, updateData.saleDate);
 
       const returns = await tx.saleReturn.findMany({
         where: { saleId: targetSaleId, deletedAt: null },
@@ -1124,6 +1128,7 @@ export class SalesService {
             ? advanceClaim
             : undefined,
         paymentMethod,
+        paymentDate: moneyDate(updateData.saleDate ?? existing.saleDate),
       });
 
       // due / paymentStatus are always derived (audit SAL-03)

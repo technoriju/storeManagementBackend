@@ -8,9 +8,13 @@ import {
   Body,
   UseGuards,
   Req,
+  Res,
+  ParseIntPipe,
 } from "@nestjs/common";
 import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
+import type { Response } from "express";
 import { SettingsService } from "./settings.service";
+import { YearEndService } from "./year-end.service";
 import { CreateSettingDto } from "./dto/create-setting.dto";
 import { UpdateSettingDto } from "./dto/update-setting.dto";
 import { YearLockDto } from "./dto/year-lock.dto";
@@ -23,12 +27,31 @@ import { Permissions } from "../auth/decorators/permissions.decorator";
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller("settings")
 export class SettingsController {
-  constructor(private readonly service: SettingsService) {}
+  constructor(
+    private readonly service: SettingsService,
+    private readonly yearEnd: YearEndService,
+  ) {}
 
   @ApiOperation({ summary: "Get all settings" })
   @Get()
   findAll() {
     return this.service.findAll();
+  }
+
+  @ApiOperation({
+    summary: "Checks and figures of a financial year (owner only)",
+  })
+  @Permissions("*")
+  @Get("year-end/:year")
+  getYearEnd(@Param("year", ParseIntPipe) year: number) {
+    return this.yearEnd.overview(year);
+  }
+
+  @ApiOperation({ summary: "Download the whole database (owner only)" })
+  @Permissions("*")
+  @Get("year-end-backup")
+  downloadBackup(@Res() res: Response) {
+    return this.yearEnd.sendBackup(res);
   }
 
   @ApiOperation({ summary: "Get a setting by key" })
@@ -41,7 +64,7 @@ export class SettingsController {
   @Permissions("*")
   @Put("year-lock")
   setYearLock(@Body() dto: YearLockDto, @Req() req: any) {
-    return this.service.setYearLock(dto, req?.user?.id);
+    return this.yearEnd.setYearLock(dto, req?.user?.id);
   }
 
   @ApiOperation({ summary: "Update or create a setting by key" })

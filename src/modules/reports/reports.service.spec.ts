@@ -365,7 +365,7 @@ describe("ReportsService", () => {
     expect(purchases.summary.totalReturned).toBe(60);
   });
 
-  it("1d. annual report shows returns in the month of the bill, the sales stay as billed", async () => {
+  it("1d. annual report shows returns in the month of the return, the sales stay as billed", async () => {
     const [sale] = await mockPrisma.sale.findMany();
     const [purchase] = await mockPrisma.purchase.findMany();
     mockPrisma.sale.findMany.mockResolvedValueOnce([
@@ -373,12 +373,18 @@ describe("ReportsService", () => {
         ...sale,
         saleDate: new Date(2026, 2, 31),
         grandTotal: 500,
-        returns: [{ totalAmount: 30.5 }, { totalAmount: 10 }],
       },
+    ]);
+    mockPrisma.saleReturn.findMany.mockResolvedValueOnce([
+      { returnDate: new Date(2026, 2, 5), totalAmount: 30.5 },
+      { returnDate: new Date(2026, 2, 31), totalAmount: 10 },
+    ]);
+    mockPrisma.purchaseReturn.findMany.mockResolvedValueOnce([
+      { returnDate: new Date(2025, 5, 1), totalAmount: 200 },
     ]);
     // Net profit of the month: 100
     jest.spyOn(service as any, "profitRows").mockResolvedValueOnce({
-      rows: [{ saleDate: new Date(2026, 2, 31), grossProfit: 100 }],
+      rows: [{ date: new Date(2026, 2, 31), grossProfit: 100 }],
       estimatedLines: 0,
     });
     mockPrisma.expense.findMany.mockResolvedValueOnce([]);
@@ -387,7 +393,6 @@ describe("ReportsService", () => {
         ...purchase,
         purchaseDate: new Date(2025, 4, 1),
         grandTotal: 800,
-        returns: [{ totalAmount: 200 }],
       },
     ]);
     // Financial year 2025-26: April 2025 to March 2026
@@ -407,7 +412,8 @@ describe("ReportsService", () => {
       "Mar 2026",
     ]);
     expect(months[11]).toMatchObject({ sales: 500, salesReturned: 40.5 });
-    expect(months[1]).toMatchObject({ purchases: 800, purchasesReturned: 200 });
+    expect(months[1]).toMatchObject({ purchases: 800, purchasesReturned: 0 });
+    expect(months[2]).toMatchObject({ purchases: 0, purchasesReturned: 200 });
     expect(summary).toMatchObject({
       yearLabel: "2025-26",
       totalTurnover: 500,
@@ -418,8 +424,71 @@ describe("ReportsService", () => {
     // 100 on 500 - 40.5
     expect(months[11].margin).toBe(21.8);
     expect(summary.avgNetMargin).toBe(21.8);
-    const [args] = mockPrisma.purchase.findMany.mock.lastCall as any;
-    expect(args.select.returns.where).toEqual({ deletedAt: null });
+    const [args] = mockPrisma.purchaseReturn.findMany.mock.lastCall as any;
+    expect(args.where).toMatchObject({
+      deletedAt: null,
+      returnDate: {
+        gte: new Date(2025, 3, 1),
+        lte: new Date(2026, 2, 31, 23, 59, 59, 999),
+      },
+    });
+  });
+
+  it("1e. a return lowers the profit of the year of the return, not of the bill", async () => {
+    const day = (text: string) => new Date(`${text}T12:00:00`);
+    const bill = {
+      id: 1n,
+      invoiceNumber: "S1/25-26/00001",
+      saleDate: day("2026-03-20"),
+      grandTotal: 236,
+      taxTotal: 36,
+      items: [
+        // Two lines of one product: a piece cost 55 on average
+        { productId: 7n, quantity: 1, baseQuantity: 1, costAmount: 50 },
+        { productId: 7n, quantity: 1, baseQuantity: 1, costAmount: 60 },
+      ],
+    };
+    const back = {
+      returnDate: day("2026-05-10"),
+      totalAmount: 118,
+      taxTotal: 18,
+      items: [{ productId: 7n, quantity: 1, baseQuantity: 1 }],
+      sale: bill,
+    };
+    const inside = (range: any, date: Date) =>
+      !range || (date >= range.gte && date <= range.lte);
+    const db = {
+      sale: {
+        findMany: async ({ where }: any) =>
+          inside(where.saleDate, bill.saleDate) ? [bill] : [],
+      },
+      saleReturn: {
+        findMany: async ({ where }: any) =>
+          inside(where.returnDate, back.returnDate) ? [back] : [],
+      },
+      expense: { aggregate: async () => ({ _sum: { amount: 0 } }) },
+      income: { aggregate: async () => ({ _sum: { amount: 0 } }) },
+    };
+    const profit = async (startDate?: string, endDate?: string) =>
+      (
+        await new ReportsService(db as any).getProfitReport({
+          startDate,
+          endDate,
+        } as any)
+      ).summary;
+    expect(await profit("2025-04-01", "2026-03-31")).toMatchObject({
+      totalRevenue: 200,
+      totalReturns: 0,
+      costOfGoodsSold: 110,
+      grossProfit: 90,
+    });
+    expect(await profit("2026-04-01", "2027-03-31")).toMatchObject({
+      totalRevenue: -100,
+      totalReturns: 100,
+      costOfGoodsSold: -55,
+      grossProfit: -45,
+    });
+    expect((await profit()).grossProfit).toBe(45);
   });
 
   it("1b. should count only completed bills unless a status is asked for", async () => {
@@ -440,6 +509,7 @@ describe("ReportsService", () => {
   });
 
   it("3. should return profit report", async () => {
+    mockPrisma.saleReturn.findMany.mockResolvedValueOnce([]);
     const res = await service.getProfitReport({});
     // revenue excludes the 180 of tax collected (audit RPT-01)
     expect(res.summary.totalRevenue).toBe(950);
@@ -450,6 +520,7 @@ describe("ReportsService", () => {
   });
 
   it("3b. net profit = gross profit + other income - expenses", async () => {
+    mockPrisma.saleReturn.findMany.mockResolvedValueOnce([]);
     const { summary } = await service.getProfitReport({});
     expect(summary.otherIncome).toBeGreaterThan(0);
     expect(summary.netProfit).toBeCloseTo(
@@ -501,7 +572,15 @@ describe("ReportsService", () => {
             baseQuantity: 1,
             total: 118,
             taxAmount: 18,
-            saleReturn: { saleId: 1n },
+            // Its bill can be older than the period of the report
+            saleReturn: {
+              sale: {
+                items: [
+                  { ...line, productId: 1n, costAmount: 700 },
+                  { ...line, productId: 2n, costAmount: 1 },
+                ],
+              },
+            },
           },
         ],
       },

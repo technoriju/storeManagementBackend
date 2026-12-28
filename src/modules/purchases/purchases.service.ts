@@ -49,6 +49,8 @@ import { attachCashReceived } from "../payments/cash-received.helper";
 import {
   cashOf,
   loadDocumentPayments,
+  moneyDate,
+  moveBillMoney,
   ownBillPayments,
   recordBalanceAdjustment,
   releaseOtherDocuments,
@@ -318,6 +320,7 @@ export class PurchasesService {
           cash,
           advance: claimedAdvance > 0 ? advanceVal : undefined,
           paymentMethod,
+          paymentDate: moneyDate(purchase.purchaseDate),
         });
         if (Math.abs(settledPaid - paidVal) > 0.001) {
           await tx.purchase.update({
@@ -1200,6 +1203,12 @@ export class PurchasesService {
           billNo,
         );
       }
+      await moveBillMoney(
+        tx,
+        payments,
+        existing.purchaseDate,
+        updateData.purchaseDate,
+      );
 
       const returns = await tx.purchaseReturn.findMany({
         where: { purchaseId: targetPurchaseId, deletedAt: null },
@@ -1230,7 +1239,9 @@ export class PurchasesService {
             ? advanceClaim
             : undefined,
         paymentMethod,
-        paymentDate: addPayment ? undefined : updateData.purchaseDate,
+        paymentDate: addPayment
+          ? undefined
+          : moneyDate(updateData.purchaseDate ?? existing.purchaseDate),
         separatePayment: addPayment,
       });
 

@@ -14,6 +14,7 @@ import {
   isCancelledStatus,
   isStockedStatus,
   lineBaseQuantity,
+  purchaseCostPerBase,
   resolveWarehouseId,
   reverseAverageCost,
   round4,
@@ -28,6 +29,7 @@ import { derivePaymentState } from "../../common/money/document-totals";
 import { lockParties } from "../payments/allocation.helper";
 import {
   loadDocumentPayments,
+  moneyDate,
   payFromFreeCredit,
   settleDocument,
 } from "../payments/settlement.helper";
@@ -37,28 +39,6 @@ import {
 } from "../payments/payment-account.helper";
 import { normalizePaymentMethod } from "../payments/payment-types";
 import { voidPayments } from "../payments/payment-void.helper";
-
-/**
- * Net cost per stock unit of each product on the original purchase:
- * sum(total - tax) / sum(base qty). The same value receiveLine added to the
- * weighted average, so a return takes out exactly what the purchase put in (audit RA-07).
- */
-function purchaseCostPerBase(lines: any[]): Map<string, number> {
-  const qty = new Map<string, number>();
-  const cost = new Map<string, number>();
-  for (const l of lines || []) {
-    const k = l.productId.toString();
-    qty.set(k, (qty.get(k) || 0) + lineBaseQuantity(l));
-    cost.set(
-      k,
-      (cost.get(k) || 0) +
-        Math.max(0, Number(l.total || 0) - Number(l.taxAmount || 0)),
-    );
-  }
-  const out = new Map<string, number>();
-  for (const [k, q] of qty) if (q > 0) out.set(k, (cost.get(k) || 0) / q);
-  return out;
-}
 
 @Injectable()
 export class PurchaseReturnsService {
@@ -254,7 +234,7 @@ export class PurchaseReturnsService {
             await tx.payment.create({
               data: {
                 bankAccountId,
-                paymentDate: new Date(),
+                paymentDate: moneyDate(returnData.returnDate),
                 amount: refund,
                 paymentMethod: normalizePaymentMethod(refundMethod),
                 referenceNumber: returnNumber,

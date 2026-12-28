@@ -390,14 +390,34 @@ export class BankingService {
       (a, b) => at(a.date) - at(b.date) || at(a.createdAt) - at(b.createdAt),
     );
 
+    // A period starts with the balance of the entries before it
+    const from = query?.startDate
+      ? new Date(query.startDate).setHours(0, 0, 0, 0)
+      : -Infinity;
+    const until = query?.endDate
+      ? new Date(query.endDate).setHours(23, 59, 59, 999)
+      : Infinity;
     const openingBalance = Number(
-      account.linkStartAt ? account.linkStartBalance : account.openingBalance,
+      rows
+        .filter((r) => at(r.date) < from)
+        .reduce(
+          (sum, r) => sum + r.credit - r.debit,
+          Number(
+            account.linkStartAt
+              ? account.linkStartBalance
+              : account.openingBalance,
+          ),
+        )
+        .toFixed(2),
+    );
+    const period = rows.filter(
+      (r) => at(r.date) >= from && at(r.date) <= until,
     );
     let runningBalance = openingBalance;
     let totalDebit = 0;
     let totalCredit = 0;
 
-    const statementEntries = rows.map((r) => {
+    const statementEntries = period.map((r) => {
       totalDebit += r.debit;
       totalCredit += r.credit;
       runningBalance = runningBalance + r.credit - r.debit;
@@ -422,7 +442,10 @@ export class BankingService {
         openingBalance,
         totalDebit: Number(totalDebit.toFixed(2)),
         totalCredit: Number(totalCredit.toFixed(2)),
-        closingBalance: Number(account.currentBalance),
+        closingBalance:
+          until === Infinity
+            ? Number(account.currentBalance)
+            : Number(runningBalance.toFixed(2)),
       },
       entries: statementEntries,
     };

@@ -26,6 +26,7 @@ import { derivePaymentState } from "../../common/money/document-totals";
 import { lockParties } from "../payments/allocation.helper";
 import {
   loadDocumentPayments,
+  moneyDate,
   payFromFreeCredit,
   settleDocument,
 } from "../payments/settlement.helper";
@@ -214,7 +215,7 @@ export class SaleReturnsService {
             await tx.payment.create({
               data: {
                 bankAccountId,
-                paymentDate: new Date(),
+                paymentDate: moneyDate(returnData.returnDate),
                 amount: refund,
                 paymentMethod: normalizePaymentMethod(refundMethod),
                 referenceNumber: returnNumber,
