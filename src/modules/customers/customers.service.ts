@@ -9,6 +9,12 @@ import {
   isStockedStatus,
   POSTED_STATUS_VALUES,
 } from "../inventory/stock-ledger.helper";
+import { assertYearOpen } from "../../common/financial-year";
+import {
+  assertMayChangeOpening,
+  ActingUser,
+} from "../../common/opening-balance";
+import { lockParties } from "../payments/allocation.helper";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateCustomerDto } from "./dto/create-customer.dto";
 import { UpdateCustomerDto } from "./dto/update-customer.dto";
@@ -134,7 +140,7 @@ export class CustomersService {
     return { total: rows.length, changed };
   }
 
-  async create(createCustomerDto: CreateCustomerDto) {
+  async create(createCustomerDto: CreateCustomerDto, user?: ActingUser) {
     // Two real customers can share a name; only the same phone (or the same name with no phone
     // on either record, i.e. a retried request) is treated as the same customer (audit PAY-06).
     const phone = (createCustomerDto as any).phone
@@ -155,10 +161,14 @@ export class CustomersService {
       return existing;
     }
 
+    const openingBalance = createCustomerDto.openingBalance ?? 0;
+    if (openingBalance)
+      assertMayChangeOpening(user, "customers:adjust_balance");
     const created = await this.prisma.customer.create({
       data: {
         ...createCustomerDto,
-        outstandingBalance: 0,
+        openingBalance,
+        outstandingBalance: openingBalance,
       },
     });
     return created;
@@ -194,7 +204,11 @@ export class CustomersService {
     return item;
   }
 
-  async update(id: number, updateCustomerDto: UpdateCustomerDto) {
+  async update(
+    id: number,
+    updateCustomerDto: UpdateCustomerDto,
+    user?: ActingUser,
+  ) {
     const item = await this.prisma.customer.findFirst({
       where: { id, deletedAt: null },
     });
@@ -216,12 +230,26 @@ export class CustomersService {
       }
     }
 
-    await this.prisma.customer.update({
-      where: { id },
-      data: {
-        ...updateCustomerDto,
-        version: { increment: 1 },
-      },
+    const opening = updateCustomerDto.openingBalance ?? undefined;
+    const openingChanged =
+      opening !== undefined && opening !== Number(item.openingBalance || 0);
+    if (openingChanged)
+      assertMayChangeOpening(user, "customers:adjust_balance");
+
+    await this.prisma.$transaction(async (tx) => {
+      if (openingChanged) {
+        await lockParties(tx, "sale", [id]);
+        await assertYearOpen(tx, item.createdAt);
+      }
+      await tx.customer.update({
+        where: { id },
+        data: {
+          ...updateCustomerDto,
+          openingBalance: opening,
+          version: { increment: 1 },
+        },
+      });
+      if (openingChanged) await recalculateCustomerBalance(tx, id);
     });
 
     return this.findOne(id);

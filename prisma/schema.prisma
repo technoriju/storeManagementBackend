@@ -821,6 +821,8 @@ model Payment {
   customerId      Int?
   supplierId      Int?
   bankAccountId   Int?
+  /// Purchase bill this payment was made with: a supplier uses the same bill number again next year
+  purchaseId      BigInt?
   clientRequestId String?  @unique
 
   status    String    @default("ACTIVE")

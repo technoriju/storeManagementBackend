@@ -9,6 +9,12 @@ import {
   isStockedStatus,
   POSTED_STATUS_VALUES,
 } from "../inventory/stock-ledger.helper";
+import { assertYearOpen } from "../../common/financial-year";
+import {
+  assertMayChangeOpening,
+  ActingUser,
+} from "../../common/opening-balance";
+import { lockParties } from "../payments/allocation.helper";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateSupplierDto } from "./dto/create-supplier.dto";
 import { UpdateSupplierDto } from "./dto/update-supplier.dto";
@@ -134,7 +140,7 @@ export class SuppliersService {
     return { total: rows.length, changed };
   }
 
-  async create(createSupplierDto: CreateSupplierDto) {
+  async create(createSupplierDto: CreateSupplierDto, user?: ActingUser) {
     const existing = await this.prisma.supplier.findFirst({
       where: { name: createSupplierDto.name, deletedAt: null },
     });
@@ -142,10 +148,17 @@ export class SuppliersService {
       throw new ConflictException("Supplier name already exists");
     }
 
+    const openingBalance = createSupplierDto.openingBalance ?? 0;
+    if (openingBalance)
+      assertMayChangeOpening(user, "suppliers:adjust_balance");
     const created = await this.prisma.supplier.create({
-      data: createSupplierDto,
+      data: {
+        ...createSupplierDto,
+        openingBalance,
+        outstandingBalance: openingBalance,
+      },
     });
-    return { ...created, outstandingBalance: 0 };
+    return { ...created, outstandingBalance: openingBalance };
   }
 
   async findAll() {
@@ -175,7 +188,11 @@ export class SuppliersService {
     };
   }
 
-  async update(id: number, updateSupplierDto: UpdateSupplierDto) {
+  async update(
+    id: number,
+    updateSupplierDto: UpdateSupplierDto,
+    user?: ActingUser,
+  ) {
     const item = await this.prisma.supplier.findFirst({
       where: { id, deletedAt: null },
     });
@@ -197,12 +214,26 @@ export class SuppliersService {
       }
     }
 
-    await this.prisma.supplier.update({
-      where: { id },
-      data: {
-        ...updateSupplierDto,
-        version: { increment: 1 },
-      },
+    const opening = updateSupplierDto.openingBalance ?? undefined;
+    const openingChanged =
+      opening !== undefined && opening !== Number(item.openingBalance || 0);
+    if (openingChanged)
+      assertMayChangeOpening(user, "suppliers:adjust_balance");
+
+    await this.prisma.$transaction(async (tx) => {
+      if (openingChanged) {
+        await lockParties(tx, "purchase", [id]);
+        await assertYearOpen(tx, item.createdAt);
+      }
+      await tx.supplier.update({
+        where: { id },
+        data: {
+          ...updateSupplierDto,
+          openingBalance: opening,
+          version: { increment: 1 },
+        },
+      });
+      if (openingChanged) await recalculateSupplierBalance(tx, id);
     });
 
     return this.findOne(id);

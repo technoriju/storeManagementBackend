@@ -7,11 +7,13 @@ import {
   Param,
   Body,
   UseGuards,
+  Req,
 } from "@nestjs/common";
 import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { SettingsService } from "./settings.service";
 import { CreateSettingDto } from "./dto/create-setting.dto";
 import { UpdateSettingDto } from "./dto/update-setting.dto";
+import { YearLockDto } from "./dto/year-lock.dto";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard";
 import { PermissionsGuard } from "../auth/guards/permissions.guard";
 import { Permissions } from "../auth/decorators/permissions.decorator";
@@ -33,6 +35,13 @@ export class SettingsController {
   @Get(":key")
   findByKey(@Param("key") key: string) {
     return this.service.findByKey(key);
+  }
+
+  @ApiOperation({ summary: "Close or open financial years (owner only)" })
+  @Permissions("*")
+  @Put("year-lock")
+  setYearLock(@Body() dto: YearLockDto, @Req() req: any) {
+    return this.service.setYearLock(dto, req?.user?.id);
   }
 
   @ApiOperation({ summary: "Update or create a setting by key" })

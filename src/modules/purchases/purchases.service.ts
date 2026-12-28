@@ -8,6 +8,11 @@ import {
 import { Prisma } from "@prisma/client";
 import { resolveInterState } from "../../common/gst";
 import {
+  assertYearOpen,
+  financialYearOf,
+  financialYearRange,
+} from "../../common/financial-year";
+import {
   linkSourceDocument,
   unlinkSourceDocument,
 } from "../../common/converted-document";
@@ -44,6 +49,7 @@ import { attachCashReceived } from "../payments/cash-received.helper";
 import {
   cashOf,
   loadDocumentPayments,
+  ownBillPayments,
   recordBalanceAdjustment,
   releaseOtherDocuments,
   renumberPayments,
@@ -128,6 +134,7 @@ export class PurchasesService {
     try {
       created = await this.prisma.$transaction(async (tx) => {
         await lockParties(tx, "purchase", [purchaseData.supplierId]);
+        await assertYearOpen(tx, purchaseData.purchaseDate);
 
         // 1. Units: stock is held in the base unit (audit SAL-04)
         const resolvedItems: any[] = [];
@@ -178,19 +185,12 @@ export class PurchasesService {
 
         // Same supplier bill entered twice (audit PUR-04)
         if (resolvedSupplierId && purchaseData.invoiceNumber) {
-          const dup = await tx.purchase.findFirst({
-            where: {
-              supplierId: resolvedSupplierId,
-              invoiceNumber: String(purchaseData.invoiceNumber),
-              deletedAt: null,
-            },
-            select: { id: true },
-          });
-          if (dup) {
-            throw new ConflictException(
-              `Bill ${purchaseData.invoiceNumber} from this supplier is already recorded`,
-            );
-          }
+          await this.assertNewBill(
+            tx,
+            resolvedSupplierId,
+            String(purchaseData.invoiceNumber),
+            new Date(purchaseData.purchaseDate),
+          );
         }
 
         // Supplier balance adjustment: explicit, and only with permission (audit SAL-02). The
@@ -357,6 +357,30 @@ export class PurchasesService {
     } catch (_) {
       return this.formatPurchase(created);
     }
+  }
+
+  /** A supplier uses a bill number once in a financial year; in the next year the numbers start again. */
+  private async assertNewBill(
+    tx: any,
+    supplierId: number,
+    invoiceNumber: string,
+    purchaseDate: Date,
+    exceptId?: bigint,
+  ) {
+    const dup = await tx.purchase.findFirst({
+      where: {
+        supplierId,
+        invoiceNumber,
+        deletedAt: null,
+        purchaseDate: financialYearRange(financialYearOf(purchaseDate)),
+        ...(exceptId !== undefined && { id: { not: exceptId } }),
+      },
+      select: { id: true },
+    });
+    if (dup && dup.id !== exceptId)
+      throw new ConflictException(
+        `Bill ${invoiceNumber} from this supplier is already recorded`,
+      );
   }
 
   private async supplierGstin(tx: any, id: number | null) {
@@ -699,8 +723,10 @@ export class PurchasesService {
       this.prisma.purchase.findFirst({
         where: { ...where, deletedAt: null },
         include: this.purchaseInclude,
+        orderBy: { id: "desc" },
       });
-    // The id wins over a bill whose number happens to look like that id
+    // The id wins over a bill whose number happens to look like that id. A number can come back
+    // every financial year: the newest bill is meant.
     const item =
       (purchaseId !== null ? await find({ id: purchaseId }) : null) ??
       (await find({ invoiceNumber: idStr }));
@@ -747,13 +773,25 @@ export class PurchasesService {
             },
           },
         },
+        orderBy: { id: "desc" },
       });
     // The id wins: two suppliers can use the same bill number, so the number is only for a bill
     // the app does not know the id of yet
+    const byId = purchaseId !== null ? await find({ id: purchaseId }) : null;
+    // A deleted bill: last year's bill with the same number must not be changed instead of it
+    const isDeleted =
+      !byId &&
+      purchaseId !== null &&
+      (await this.prisma.purchase.findFirst({
+        where: { id: purchaseId, deletedAt: { not: null } },
+        select: { id: true },
+      }));
     const existing: any =
-      (purchaseId !== null ? await find({ id: purchaseId }) : null) ??
-      (await find({ invoiceNumber: idStr })) ??
-      (invNum ? await find({ invoiceNumber: invNum }) : null);
+      byId ??
+      (isDeleted
+        ? null
+        : ((await find({ invoiceNumber: idStr })) ??
+          (invNum ? await find({ invoiceNumber: invNum }) : null)));
     if (!existing) {
       throw new NotFoundException("Purchase not found");
     }
@@ -858,6 +896,12 @@ export class PurchasesService {
           }),
       );
       if (!existing) throw new NotFoundException("Purchase not found");
+      // An order that was never received is in no year yet: only its new date counts
+      await assertYearOpen(
+        tx,
+        isStockedStatus(existing.status) ? existing.purchaseDate : null,
+        purchaseData.purchaseDate ?? existing.purchaseDate,
+      );
 
       const resolvedWarehouseId: number | null =
         purchaseData.warehouseId !== undefined &&
@@ -1072,21 +1116,22 @@ export class PurchasesService {
       );
       // A renamed bill keeps its own payment: new or kept payments carry the new bill number
       const billNo = updateData.invoiceNumber ?? existing.invoiceNumber;
-      if (partyId && (partyChanged || billNo !== existing.invoiceNumber)) {
-        const dup = await tx.purchase.findFirst({
-          where: {
-            supplierId: partyId,
-            invoiceNumber: billNo,
-            deletedAt: null,
-            id: { not: targetPurchaseId },
-          },
-          select: { id: true },
-        });
-        if (dup && dup.id !== targetPurchaseId) {
-          throw new ConflictException(
-            `Bill ${billNo} from this supplier is already recorded`,
-          );
-        }
+      const billDate = updateData.purchaseDate ?? existing.purchaseDate;
+      if (
+        partyId &&
+        (partyChanged ||
+          billNo !== existing.invoiceNumber ||
+          (updateData.purchaseDate &&
+            financialYearOf(billDate) !==
+              financialYearOf(existing.purchaseDate)))
+      ) {
+        await this.assertNewBill(
+          tx,
+          partyId,
+          billNo,
+          billDate,
+          targetPurchaseId,
+        );
       }
       const advanceClaimOf = (show: any, advance: any, total: number) =>
         show ? Math.min(Math.max(0, Number(advance || 0)), total) : 0;
@@ -1240,6 +1285,7 @@ export class PurchasesService {
           },
         },
       },
+      orderBy: { id: "desc" },
     });
     if (!existing) {
       throw new NotFoundException("Purchase not found");
@@ -1254,6 +1300,8 @@ export class PurchasesService {
       });
       if (!claimed || claimed.count !== 1)
         throw new NotFoundException("Purchase not found");
+      if (isStockedStatus(existing.status))
+        await assertYearOpen(tx, existing.purchaseDate);
       await unlinkSourceDocument(tx, "purchaseOrder", existing.id);
 
       let targetWarehouseId = existing.warehouseId;
@@ -1314,9 +1362,10 @@ export class PurchasesService {
         const returns: any[] = tx.purchaseReturn.findMany
           ? await tx.purchaseReturn.findMany({
               where: { purchaseId: existing.id, deletedAt: null },
-              select: { returnNumber: true },
+              select: { returnNumber: true, returnDate: true },
             })
           : [];
+        await assertYearOpen(tx, ...(returns || []).map((r) => r.returnDate));
         const numbers = (returns || [])
           .map((r) => r.returnNumber)
           .filter(Boolean);
@@ -1366,7 +1415,7 @@ export class PurchasesService {
                 deletedAt: null,
               },
             })) || []
-          ).filter(isAdjustment)
+          ).filter(await ownBillPayments(tx, "purchase", existing))
         : [];
       await releaseOtherDocuments(
         tx,
@@ -1382,15 +1431,11 @@ export class PurchasesService {
           where: { id: { in: otherLinkIds } },
         });
       }
-      if (existing.invoiceNumber && existing.supplierId) {
-        // balance-adjustment rows created for this bill
+      // balance-adjustment rows created for this bill
+      if (adjustments.length > 0) {
+        await assertYearOpen(tx, ...adjustments.map((p) => p.paymentDate));
         await tx.payment.updateMany({
-          where: {
-            referenceNumber: existing.invoiceNumber,
-            supplierId: existing.supplierId,
-            paymentMethod: "adjustment",
-            deletedAt: null,
-          },
+          where: { id: { in: adjustments.map((p) => p.id) }, deletedAt: null },
           data: { deletedAt: new Date() },
         });
       }

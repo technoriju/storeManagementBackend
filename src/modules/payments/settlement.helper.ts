@@ -1,4 +1,5 @@
 import { BadRequestException } from "@nestjs/common";
+import { assertYearOpen } from "../../common/financial-year";
 import { recalculateCustomerBalance } from "../customers/customers.service";
 import { recalculateSupplierBalance } from "../suppliers/suppliers.service";
 import { POSTED_STATUS_VALUES } from "../inventory/stock-ledger.helper";
@@ -47,6 +48,32 @@ export interface DocumentPayments {
   others: any[];
 }
 
+/**
+ * Which payments with the number of this bill were really made with it. A supplier's bill numbers
+ * start again every year, so last year's bill can have the same number. A payment names its bill
+ * (`purchaseId`); one without it is older than that rule and belongs to the first bill with the number.
+ */
+export async function ownBillPayments(
+  tx: any,
+  kind: PartyKind,
+  doc: { id: bigint; invoiceNumber: string; supplierId?: number | null },
+): Promise<(payment: any) => boolean> {
+  if (kind === "sale") return () => true;
+  const first = doc.supplierId
+    ? await tx.purchase?.findFirst?.({
+        where: {
+          supplierId: doc.supplierId,
+          invoiceNumber: doc.invoiceNumber,
+          deletedAt: null,
+          id: { lt: doc.id },
+        },
+        select: { id: true },
+      })
+    : null;
+  const isFirst = !(first && first.id < doc.id);
+  return (p) => (p.purchaseId ? p.purchaseId === doc.id : isFirst);
+}
+
 export async function loadDocumentPayments(
   tx: any,
   kind: PartyKind,
@@ -61,7 +88,12 @@ export async function loadDocumentPayments(
       orderBy: { id: "asc" },
     })) || [];
   const links = rows.filter((l) => l.payment && !l.payment.deletedAt);
+  const ofThisBill = await ownBillPayments(tx, kind, {
+    ...doc,
+    supplierId: partyId,
+  });
   const isOwn = (p: any) =>
+    ofThisBill(p) &&
     p.referenceNumber === doc.invoiceNumber &&
     !isAdjustment(p) &&
     (!p.type || side.moneyTypes.includes(String(p.type).toLowerCase()));
@@ -107,11 +139,15 @@ export async function loadDocumentPayments(
 export async function renumberPayments(
   tx: any,
   kind: PartyKind,
-  doc: { invoiceNumber: string },
+  doc: { id: bigint; invoiceNumber: string },
   payments: DocumentPayments,
   partyId: number | null | undefined,
   billNo: string,
 ) {
+  const ofThisBill = await ownBillPayments(tx, kind, {
+    ...doc,
+    supplierId: partyId,
+  });
   const adjustments: any[] = partyId
     ? await tx.payment.findMany({
         where: {
@@ -124,12 +160,17 @@ export async function renumberPayments(
     : [];
   const ids = [
     ...payments.own.map((x) => x.payment.id),
-    ...adjustments.filter(isAdjustment).map((p) => p.id),
+    ...adjustments
+      .filter((p) => isAdjustment(p) && ofThisBill(p))
+      .map((p) => p.id),
   ];
   if (ids.length > 0) {
     await tx.payment.updateMany({
       where: { id: { in: ids }, deletedAt: null },
-      data: { referenceNumber: billNo },
+      data: {
+        referenceNumber: billNo,
+        ...(kind === "purchase" && { purchaseId: doc.id }),
+      },
     });
   }
 }
@@ -292,9 +333,13 @@ export async function settleDocument(
     for (const x of own) {
       for (const l of linksElsewhere(x.payment))
         await giveBack(l, x.payment, linkAmount(l, x.payment));
+      await assertYearOpen(tx, x.payment.paymentDate);
       await tx.payment.update({
         where: { id: x.payment.id },
-        data: { [side.partyKey]: partyId },
+        data: {
+          [side.partyKey]: partyId,
+          ...(kind === "purchase" && { purchaseId: doc.id }),
+        },
       });
     }
   }
@@ -304,6 +349,7 @@ export async function settleDocument(
   const delta = o.cash === undefined ? 0 : money(o.cash - oldCash);
   let extra = 0;
   const setAmount = async (payment: any, amount: number) => {
+    await assertYearOpen(tx, payment.paymentDate);
     const method = o.paymentMethod
       ? normalizePaymentMethod(o.paymentMethod)
       : undefined;
@@ -352,6 +398,7 @@ export async function settleDocument(
           referenceNumber: doc.invoiceNumber,
           type: kind === "sale" ? "receive" : "pay",
           [side.partyKey]: partyId,
+          ...(kind === "purchase" && { purchaseId: doc.id }),
         },
       });
       await moveAccount(tx, bankAccountId, kind === "sale" ? delta : -delta);
@@ -521,6 +568,10 @@ export async function recordBalanceAdjustment(
 ) {
   const { invoiceNumber } = o.doc;
   const side = ledgerSide(tx, kind);
+  const ofThisBill = await ownBillPayments(tx, kind, {
+    ...o.doc,
+    supplierId: o.partyId,
+  });
   const owesMore = kind === "sale" ? "pay" : "receive";
   const owesLess = kind === "sale" ? "receive" : "pay";
   const existing: any[] = (
@@ -533,7 +584,7 @@ export async function recordBalanceAdjustment(
       },
       orderBy: { id: "asc" },
     })) || []
-  ).filter(isAdjustment);
+  ).filter((p) => isAdjustment(p) && ofThisBill(p));
   const stored = sum(existing, (p) =>
     String(p.type).toLowerCase() === owesMore
       ? Number(p.amount)
@@ -555,6 +606,7 @@ export async function recordBalanceAdjustment(
       type: total > 0 ? owesMore : owesLess,
       notes: `Mutual balance adjustment (${total > 0 ? "+" : "-"}Rs ${Math.abs(total).toFixed(2)}) on ${invoiceNumber}`,
       [side.partyKey]: o.partyId,
+      ...(kind === "purchase" && { purchaseId: o.doc.id }),
     },
   });
   if (total < 0)

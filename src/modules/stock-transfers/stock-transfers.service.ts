@@ -4,6 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from "@nestjs/common";
+import { assertYearOpen } from "../../common/financial-year";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { requestContext } from "../../common/request-context";
 import {
@@ -125,6 +126,7 @@ export class StockTransfersService {
 
     try {
       return await this.prisma.$transaction(async (tx) => {
+        await assertYearOpen(tx, dto.transferDate ?? new Date());
         await requireWarehouseId(tx, dto.fromWarehouseId);
         await requireWarehouseId(tx, dto.toWarehouseId);
 
@@ -207,6 +209,7 @@ export class StockTransfersService {
       });
       if (claimed.count !== 1)
         throw new NotFoundException("Stock transfer not found");
+      await assertYearOpen(tx, transfer.transferDate);
       for (const item of [...transfer.items].sort(
         (a, b) => Number(a.productId) - Number(b.productId),
       ))

@@ -31,12 +31,17 @@ function memoryDb(kind: PartyKind) {
       if (v.not !== undefined) return x !== v.not;
       if (v.gt !== undefined) return x > v.gt;
       if (v.gte !== undefined) return x >= v.gte;
+      if (v.lt !== undefined) return x < v.lt;
       throw new Error(`where ${k} not supported`);
     });
   const table = (rows: any[], join: (r: any) => any = (r) => ({ ...r })) => ({
     findMany: async (a: any = {}) =>
       rows.filter((r) => match(r, a.where)).map(join),
     findUnique: async (a: any) => {
+      const r = rows.find((x) => match(x, a.where));
+      return r ? join(r) : null;
+    },
+    findFirst: async (a: any) => {
       const r = rows.find((x) => match(x, a.where));
       return r ? join(r) : null;
     },
@@ -433,4 +438,30 @@ describe("cash of an edited bill when the app sends only `paid`", () => {
       }),
     ).toBe(250);
   });
+});
+
+describe("a supplier uses the same bill number again next year", () => {
+  it.each([true, false])(
+    "each bill keeps its own payment (older payment names its bill: %s)",
+    async (named) => {
+      const db = memoryDb("purchase");
+      const old = await db.bill(500, { cash: 200 });
+      if (!named) db.payments[0].purchaseId = null;
+      const fresh = await db.bill(900);
+      Object.assign(db.docs[1], { invoiceNumber: db.docs[0].invoiceNumber });
+      await db.settle(fresh, { cash: 300 });
+
+      const cash = async (doc: any) =>
+        cashOf(await loadDocumentPayments(db.tx, "purchase", doc, 1));
+      expect(await cash(db.docs[0])).toBe(200);
+      expect(await cash(db.docs[1])).toBe(300);
+      expect([db.due(old), db.due(fresh)]).toEqual([300, 600]);
+
+      // Taking the new bill's cash back leaves last year's payment alone
+      await db.settle(fresh, { cash: 0 });
+      expect(await cash(db.docs[0])).toBe(200);
+      expect([db.due(old), db.due(fresh)]).toEqual([300, 900]);
+      expect(await db.balance()).toBe(1200);
+    },
+  );
 });

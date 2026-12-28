@@ -3,6 +3,7 @@ import {
   NotFoundException,
   ConflictException,
 } from "@nestjs/common";
+import { assertYearOpen } from "../../common/financial-year";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { requestContext } from "../../common/request-context";
 import { normalizePaymentMethod } from "../payments/payment-types";
@@ -57,6 +58,7 @@ export class ExpensesService {
     );
 
     return this.prisma.$transaction(async (tx) => {
+      await assertYearOpen(tx, expenseDate);
       const bankAccountId = await accountForMethod(tx, paymentMethod);
       await moveAccount(tx, bankAccountId, -Number(createExpenseDto.amount));
       return tx.expense.create({
@@ -181,6 +183,7 @@ export class ExpensesService {
       );
 
     return this.prisma.$transaction(async (tx) => {
+      await assertYearOpen(tx, expense.expenseDate, updateData.expenseDate);
       // Only an expense that is already on an account moves one
       if (expense.bankAccountId) {
         const account =
@@ -229,6 +232,7 @@ export class ExpensesService {
       });
       if (claimed.count !== 1)
         throw new NotFoundException(`Expense with ID ${id} not found`);
+      await assertYearOpen(tx, expense.expenseDate);
       await moveAccount(
         tx,
         expense.bankAccountId,

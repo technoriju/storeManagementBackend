@@ -385,22 +385,38 @@ describe("ReportsService", () => {
     mockPrisma.purchase.findMany.mockResolvedValueOnce([
       {
         ...purchase,
-        purchaseDate: new Date(2026, 4, 1),
+        purchaseDate: new Date(2025, 4, 1),
         grandTotal: 800,
         returns: [{ totalAmount: 200 }],
       },
     ]);
-    const { months, summary } = await service.getAnnualReport({ year: 2026 });
-    expect(months[2]).toMatchObject({ sales: 500, salesReturned: 40.5 });
-    expect(months[4]).toMatchObject({ purchases: 800, purchasesReturned: 200 });
+    // Financial year 2025-26: April 2025 to March 2026
+    const { months, summary } = await service.getAnnualReport({ year: 2025 });
+    expect(mockPrisma.expense.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          expenseDate: {
+            gte: new Date(2025, 3, 1),
+            lte: new Date(2026, 2, 31, 23, 59, 59, 999),
+          },
+        }),
+      }),
+    );
+    expect([months[0].month, months[11].month]).toEqual([
+      "Apr 2025",
+      "Mar 2026",
+    ]);
+    expect(months[11]).toMatchObject({ sales: 500, salesReturned: 40.5 });
+    expect(months[1]).toMatchObject({ purchases: 800, purchasesReturned: 200 });
     expect(summary).toMatchObject({
+      yearLabel: "2025-26",
       totalTurnover: 500,
       totalSalesReturned: 40.5,
       totalPurchases: 800,
       totalPurchasesReturned: 200,
     });
     // 100 on 500 - 40.5
-    expect(months[2].margin).toBe(21.8);
+    expect(months[11].margin).toBe(21.8);
     expect(summary.avgNetMargin).toBe(21.8);
     const [args] = mockPrisma.purchase.findMany.mock.lastCall as any;
     expect(args.select.returns.where).toEqual({ deletedAt: null });

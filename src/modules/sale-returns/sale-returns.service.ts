@@ -4,6 +4,7 @@ import {
   BadRequestException,
   ConflictException,
 } from "@nestjs/common";
+import { assertYearOpen } from "../../common/financial-year";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateSaleReturnDto } from "./dto/create-sale-return.dto";
 import { recalculateCustomerBalance } from "../customers/customers.service";
@@ -125,6 +126,7 @@ export class SaleReturnsService {
       return await this.prisma.$transaction(
         async (tx) => {
           await lockParties(tx, "sale", [sale.customerId]);
+          await assertYearOpen(tx, returnData.returnDate);
           const originalSaleItems = await tx.saleItem.findMany({
             where: { saleId: saleIdBigInt, deletedAt: null },
             include: { productUnit: true },
@@ -285,6 +287,7 @@ export class SaleReturnsService {
       });
       if (!claimed || claimed.count !== 1)
         throw new NotFoundException("Sale return not found");
+      await assertYearOpen(tx, item.returnDate);
       await tx.saleReturnItem.updateMany({
         where: { saleReturnId: id },
         data: { deletedAt: new Date() },

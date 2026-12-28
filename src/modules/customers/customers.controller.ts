@@ -7,6 +7,7 @@ import {
   Param,
   Delete,
   UseGuards,
+  Req,
 } from "@nestjs/common";
 import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { CustomersService } from "./customers.service";
@@ -37,8 +38,8 @@ export class CustomersController {
   @ApiOperation({ summary: "Create a new customer" })
   @Permissions("customers:manage|pos:create")
   @Post()
-  create(@Body() createDto: CreateCustomerDto) {
-    return this.service.create(createDto);
+  create(@Body() createDto: CreateCustomerDto, @Req() req: any) {
+    return this.service.create(createDto, req?.user);
   }
 
   @ApiOperation({ summary: "Get all customers" })
@@ -56,8 +57,12 @@ export class CustomersController {
   @ApiOperation({ summary: "Update a customer by id" })
   @Permissions("customers:manage")
   @Patch(":id")
-  update(@Param("id") id: string, @Body() updateDto: UpdateCustomerDto) {
-    return this.service.update(+id, updateDto);
+  update(
+    @Param("id") id: string,
+    @Body() updateDto: UpdateCustomerDto,
+    @Req() req: any,
+  ) {
+    return this.service.update(+id, updateDto, req?.user);
   }
 
   @ApiOperation({ summary: "Delete a customer by id" })

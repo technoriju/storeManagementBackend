@@ -135,6 +135,7 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
             },
           },
         },
+        orderBy: { id: "desc" },
       });
 
       // Verifies stock balance is deducted: 30 - 10 = 20
@@ -315,9 +316,24 @@ describe("PurchasesService - Delete and Update Stock Adjustments", () => {
       await service.update(201n, { invoiceNumber: "PB-2" } as any);
       expect(mockTx.payment.updateMany).toHaveBeenCalledWith({
         where: { id: { in: [70n] }, deletedAt: null },
-        data: { referenceNumber: "PB-2" },
+        data: { referenceNumber: "PB-2", purchaseId: 201n },
       });
     });
+  });
+
+  it("an edit of a deleted bill never lands on last year's bill with the same number", async () => {
+    // Bill 9 is deleted; bill 4 of last year has the number the edit sends
+    mockPrisma.purchase.findFirst.mockImplementation(async ({ where }: any) =>
+      where.deletedAt !== null
+        ? { id: 9n }
+        : where.invoiceNumber === "PB-7"
+          ? { id: 4n, items: [] }
+          : null,
+    );
+    await expect(
+      service.update("9", { invoiceNumber: "PB-7" } as any),
+    ).rejects.toThrow("Purchase not found");
+    mockPrisma.purchase.findFirst.mockReset();
   });
 
   describe("remove with active returns", () => {

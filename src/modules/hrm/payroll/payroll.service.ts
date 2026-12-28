@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from "@nestjs/common";
+import { assertYearOpen } from "../../../common/financial-year";
 import { PrismaService } from "../../../infrastructure/data-access/prisma/prisma.service";
 import { requestContext } from "../../../common/request-context";
 import { normalizePaymentMethod } from "../../payments/payment-types";
@@ -18,6 +19,7 @@ export class PayrollService {
    */
   private async recordSalaryExpense(tx: any, slip: any) {
     if (!(Number(slip.netSalary) > 0)) return;
+    await assertYearOpen(tx, slip.paymentDate);
     const branch = await tx.branch.findFirst({ where: { deletedAt: null } });
     const userId =
       requestContext.getStore()?.userId ?? (await tx.user.findFirst())?.id;
@@ -169,6 +171,7 @@ export class PayrollService {
         where: { payrollId: id, deletedAt: null },
       });
       if (expense) {
+        await assertYearOpen(tx, expense.expenseDate);
         await moveAccount(
           tx,
           expense.bankAccountId,

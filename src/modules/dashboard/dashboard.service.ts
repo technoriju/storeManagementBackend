@@ -1,6 +1,9 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
-import { POSTED_STATUS_VALUES } from "../inventory/stock-ledger.helper";
+import {
+  POSTED_STATUS_VALUES,
+  stockUnitCost,
+} from "../inventory/stock-ledger.helper";
 import { ReportsService } from "../reports/reports.service";
 import {
   DashboardMetricsDto,
@@ -335,7 +338,7 @@ export class DashboardService {
             where: { product: { deletedAt: null, isActive: true } },
             select: {
               quantity: true,
-              product: { select: { purchasePrice: true } },
+              product: { select: { averageCost: true, purchasePrice: true } },
             },
           })
           .catch(() => []),
@@ -382,7 +385,7 @@ export class DashboardService {
       let currentStockValue = 0;
       for (const sb of stockBalances) {
         const qty = Number(sb.quantity || 0);
-        const cost = Number(sb.product?.purchasePrice || 0);
+        const cost = stockUnitCost(sb.product) ?? 0;
         currentStockValue += qty * cost;
       }
 

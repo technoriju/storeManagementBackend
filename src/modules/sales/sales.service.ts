@@ -7,6 +7,7 @@ import {
 } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { resolveInterState } from "../../common/gst";
+import { assertYearOpen } from "../../common/financial-year";
 import {
   linkSourceDocument,
   unlinkSourceDocument,
@@ -129,6 +130,7 @@ export class SalesService {
     try {
       created = await this.prisma.$transaction(async (tx) => {
         await lockParties(tx, "sale", [saleData.customerId]);
+        await assertYearOpen(tx, saleData.saleDate);
 
         // 1. Resolve units: stock is held in the base unit (audit SAL-04)
         const resolvedItems: any[] = [];
@@ -774,6 +776,12 @@ export class SalesService {
         }),
       );
       if (!existing) throw new NotFoundException("Sale not found");
+      // An order that was never completed is in no year yet: only its new date counts
+      await assertYearOpen(
+        tx,
+        isStockedStatus(existing.status) ? existing.saleDate : null,
+        saleData.saleDate ?? existing.saleDate,
+      );
 
       const resolvedWarehouseId: number | null =
         saleData.warehouseId !== undefined && saleData.warehouseId !== null
@@ -1179,6 +1187,8 @@ export class SalesService {
       });
       if (!claimed || claimed.count !== 1)
         throw new NotFoundException("Sale not found");
+      if (isStockedStatus(existing.status))
+        await assertYearOpen(tx, existing.saleDate);
       await unlinkSourceDocument(tx, "quotation", existing.id);
 
       // 1. Restore stock only if this sale moved it, minus what returns already put back
@@ -1255,9 +1265,10 @@ export class SalesService {
       if (tx.saleReturn?.findMany) {
         const returns: any[] = await tx.saleReturn.findMany({
           where: { saleId: existing.id, deletedAt: null },
-          select: { id: true, returnNumber: true },
+          select: { id: true, returnNumber: true, returnDate: true },
         });
         if (returns.length > 0) {
+          await assertYearOpen(tx, ...returns.map((r) => r.returnDate));
           const returnIds = returns.map((r) => r.id);
           await tx.saleReturn.updateMany({
             where: { id: { in: returnIds } },
@@ -1314,6 +1325,7 @@ export class SalesService {
         });
       }
       if (existing.invoiceNumber) {
+        await assertYearOpen(tx, ...adjustments.map((p) => p.paymentDate));
         await tx.payment.updateMany({
           where: {
             referenceNumber: existing.invoiceNumber,

@@ -2,7 +2,13 @@ import { Injectable, Logger } from "@nestjs/common";
 import {
   lineBaseQuantity,
   POSTED_STATUS_VALUES,
+  stockUnitCost,
 } from "../inventory/stock-ledger.helper";
+import {
+  financialYearLabel,
+  financialYearOf,
+  financialYearRange,
+} from "../../common/financial-year";
 import { splitTax } from "../../common/gst";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { ReportFiltersDto } from "./dto/report-filters.dto";
@@ -552,6 +558,7 @@ export class ReportsService {
             quantity: true,
             product: {
               select: {
+                averageCost: true,
                 purchasePrice: true,
                 lowStockLevel: true,
                 prices: { select: { priceType: true, price: true } },
@@ -594,8 +601,9 @@ export class ReportsService {
 
     const unitCostOf = (product: any) =>
       this.toNumber(
-        product?.purchasePrice ||
+        stockUnitCost(product) ??
           product?.prices?.find((p: any) => p.priceType === "PURCHASE")?.price,
+        4,
       );
     const valueOf = (row: any) =>
       Number(
@@ -900,6 +908,8 @@ export class ReportsService {
         totalReturned,
         // The single documents, for the statement of one customer
         ...(filters.customerId && {
+          openingBalance: this.toNumber(customer.openingBalance),
+          createdAt: customer.createdAt,
           returns: partyReturns.map((r) => ({
             id: r.id,
             returnNumber: r.returnNumber,
@@ -1063,6 +1073,8 @@ export class ReportsService {
         totalReturned,
         // The single documents, for the statement of one supplier
         ...(filters.supplierId && {
+          openingBalance: this.toNumber(supplier.openingBalance),
+          createdAt: supplier.createdAt,
           returns: partyReturns.map((r) => ({
             id: r.id,
             returnNumber: r.returnNumber,
@@ -2772,9 +2784,10 @@ export class ReportsService {
   // 18. ANNUAL REPORT
   // ==========================================
   async getAnnualReport(filters: ReportFiltersDto) {
-    const targetYear = filters.year || new Date().getFullYear();
-    const startOfYear = new Date(targetYear, 0, 1, 0, 0, 0);
-    const endOfYear = new Date(targetYear, 11, 31, 23, 59, 59);
+    // Financial year, named by the calendar year it starts in: 2026 is April 2026 to March 2027
+    const targetYear = filters.year || financialYearOf(new Date());
+    const { gte: startOfYear, lte: endOfYear } = financialYearRange(targetYear);
+    const monthIndex = (date: Date) => (new Date(date).getMonth() + 9) % 12;
 
     const salesWhere: any = {
       deletedAt: null,
@@ -2800,7 +2813,7 @@ export class ReportsService {
           where: {
             ...salesWhere,
             saleDate: {
-              gte: new Date(targetYear - 1, 0, 1, 0, 0, 0),
+              gte: financialYearRange(targetYear - 1).gte,
               lt: startOfYear,
             },
           },
@@ -2844,9 +2857,6 @@ export class ReportsService {
       ]);
 
     const monthNames = [
-      "Jan",
-      "Feb",
-      "Mar",
       "Apr",
       "May",
       "Jun",
@@ -2856,12 +2866,15 @@ export class ReportsService {
       "Oct",
       "Nov",
       "Dec",
+      "Jan",
+      "Feb",
+      "Mar",
     ];
 
     const monthsData = monthNames.map((mName, idx) => {
       return {
         monthIndex: idx,
-        month: `${mName} ${targetYear}`,
+        month: `${mName} ${idx < 9 ? targetYear : targetYear + 1}`,
         sales: 0,
         salesReturned: 0,
         purchases: 0,
@@ -2874,8 +2887,7 @@ export class ReportsService {
     });
 
     sales.forEach((s) => {
-      const d = new Date(s.saleDate);
-      const mIdx = d.getMonth();
+      const mIdx = monthIndex(s.saleDate);
       if (monthsData[mIdx]) {
         monthsData[mIdx].sales += this.toNumber(s.grandTotal);
         // In the month of the bill, as in the net profit
@@ -2885,12 +2897,11 @@ export class ReportsService {
     });
 
     profits.rows.forEach((r) => {
-      monthsData[new Date(r.saleDate).getMonth()].grossProfit += r.grossProfit;
+      monthsData[monthIndex(r.saleDate)].grossProfit += r.grossProfit;
     });
 
     purchases.forEach((p) => {
-      const d = new Date(p.purchaseDate);
-      const mIdx = d.getMonth();
+      const mIdx = monthIndex(p.purchaseDate);
       if (monthsData[mIdx]) {
         monthsData[mIdx].purchases += this.toNumber(p.grandTotal);
         monthsData[mIdx].purchasesReturned += this.sumReturns(p.returns);
@@ -2898,16 +2909,16 @@ export class ReportsService {
     });
 
     expenses.forEach((e) => {
-      const d = new Date(e.expenseDate);
-      const mIdx = d.getMonth();
+      const mIdx = monthIndex(e.expenseDate);
       if (monthsData[mIdx]) {
         monthsData[mIdx].expenses += this.toNumber(e.amount);
       }
     });
 
     incomes.forEach((i) => {
-      monthsData[new Date(i.incomeDate).getMonth()].otherIncome +=
-        this.toNumber(i.amount);
+      monthsData[monthIndex(i.incomeDate)].otherIncome += this.toNumber(
+        i.amount,
+      );
     });
 
     const months = monthsData.map((m) => {
@@ -2964,6 +2975,7 @@ export class ReportsService {
     return {
       summary: {
         year: targetYear,
+        yearLabel: financialYearLabel(targetYear),
         totalTurnover,
         totalSalesReturned,
         totalPurchases,

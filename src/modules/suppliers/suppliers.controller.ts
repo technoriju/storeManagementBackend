@@ -7,6 +7,7 @@ import {
   Param,
   Delete,
   UseGuards,
+  Req,
 } from "@nestjs/common";
 import { ApiTags, ApiOperation, ApiBearerAuth } from "@nestjs/swagger";
 import { SuppliersService } from "./suppliers.service";
@@ -37,8 +38,8 @@ export class SuppliersController {
   @ApiOperation({ summary: "Create a new supplier" })
   @Permissions("suppliers:manage|purchases:create")
   @Post()
-  create(@Body() createDto: CreateSupplierDto) {
-    return this.service.create(createDto);
+  create(@Body() createDto: CreateSupplierDto, @Req() req: any) {
+    return this.service.create(createDto, req?.user);
   }
 
   @ApiOperation({ summary: "Get all suppliers" })
@@ -56,8 +57,12 @@ export class SuppliersController {
   @ApiOperation({ summary: "Update a supplier by id" })
   @Permissions("suppliers:manage")
   @Patch(":id")
-  update(@Param("id") id: string, @Body() updateDto: UpdateSupplierDto) {
-    return this.service.update(+id, updateDto);
+  update(
+    @Param("id") id: string,
+    @Body() updateDto: UpdateSupplierDto,
+    @Req() req: any,
+  ) {
+    return this.service.update(+id, updateDto, req?.user);
   }
 
   @ApiOperation({ summary: "Delete a supplier by id" })

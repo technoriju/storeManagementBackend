@@ -4,6 +4,7 @@ import {
   NotFoundException,
   BadRequestException,
 } from "@nestjs/common";
+import { assertYearOpen } from "../../common/financial-year";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateBankAccountDto } from "./dto/create-bank-account.dto";
 import { UpdateBankAccountDto } from "./dto/update-bank-account.dto";
@@ -105,6 +106,7 @@ export class BankingService {
 
     if (dto.openingBalance !== undefined) {
       const diff = Number(dto.openingBalance) - Number(account.openingBalance);
+      if (diff) await assertYearOpen(this.prisma, account.createdAt);
       updateData.openingBalance = Number(dto.openingBalance);
       // Once the real balance was typed in, the opening balance is part of it
       if (!account.linkStartAt) updateData.currentBalance = { increment: diff };
@@ -199,6 +201,7 @@ export class BankingService {
       : new Date();
 
     return this.prisma.$transaction(async (tx) => {
+      await assertYearOpen(tx, transferDate);
       // 1. Deduct from source, only while it holds the money
       const taken = await tx.bankAccount.updateMany({
         where: { id: fromAcc.id, currentBalance: { gte: amount } },
@@ -268,6 +271,7 @@ export class BankingService {
       });
       if (claimed.count !== 1)
         throw new NotFoundException(`Transfer ${id} not found`);
+      await assertYearOpen(tx, transfer.transferDate);
 
       // Reverse balances
       await moveAccount(tx, transfer.fromAccountId, amount, transfer.createdAt);

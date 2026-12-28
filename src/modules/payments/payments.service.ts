@@ -4,6 +4,7 @@ import {
   BadRequestException,
   Logger,
 } from "@nestjs/common";
+import { assertYearOpen } from "../../common/financial-year";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreatePaymentDto } from "./dto/create-payment.dto";
 import { UpdatePaymentDto } from "./dto/update-payment.dto";
@@ -227,6 +228,7 @@ export class PaymentsService {
       return await this.prisma.$transaction(async (tx) => {
         await lockParties(tx, "sale", [customerId]);
         await lockParties(tx, "purchase", [supplierId]);
+        await assertYearOpen(tx, date);
         const resolvedCustomerId = await this.requireParty(
           tx,
           "customer",
@@ -375,6 +377,7 @@ export class PaymentsService {
     return this.prisma.$transaction(async (tx) => {
       await lockParties(tx, "sale", [before.customerId, data.customerId]);
       await lockParties(tx, "purchase", [before.supplierId, data.supplierId]);
+      await assertYearOpen(tx, before.paymentDate, data.paymentDate);
       if (data.customerId !== undefined)
         data.customerId = await this.requireParty(
           tx,
@@ -474,6 +477,7 @@ export class PaymentsService {
       });
       if (!claimed || claimed.count !== 1)
         throw new NotFoundException(`Payment with ID ${id} not found`);
+      await assertYearOpen(tx, payment.paymentDate);
 
       // The invoices this payment was paying are no longer paid by it
       await this.adjustLinkedDocuments(

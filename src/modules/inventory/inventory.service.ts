@@ -10,6 +10,7 @@ import { QueryStockDto } from "./dto/query-stock.dto";
 import {
   applyStockDelta,
   findDefaultWarehouse,
+  stockUnitCost,
   updateAverageCost,
 } from "./stock-ledger.helper";
 
@@ -110,7 +111,9 @@ export class InventoryService {
       const purchasePrice = Number(p.purchasePrice || 0);
       const retailPrice = Number(p.retailPrice || 0);
       const lowStockLevel = Number(p.lowStockLevel || 0);
-      const stockValue = Number((currentStock * purchasePrice).toFixed(2));
+      const stockValue = Number(
+        (currentStock * (stockUnitCost(p) ?? 0)).toFixed(2),
+      );
 
       let status = "IN_STOCK";
       if (currentStock <= 0) {

@@ -1,3 +1,4 @@
+import { assertYearOpen } from "../../common/financial-year";
 import { moveAccount } from "./payment-account.helper";
 
 /**
@@ -18,6 +19,7 @@ export async function voidPayments(tx: any, where: any): Promise<number> {
     where: { ...where, deletedAt: null },
   });
   if (rows.length === 0) return 0;
+  await assertYearOpen(tx, ...rows.map((p) => p.paymentDate));
   for (const p of rows) {
     if (p.bankAccountId) {
       const t = String(p.type || "receive").toLowerCase();
