@@ -2,6 +2,11 @@ import { Injectable, OnModuleInit, OnModuleDestroy } from "@nestjs/common";
 import { PrismaClient } from "@prisma/client";
 import { auditTxBuffer, requestContext } from "../../../common/request-context";
 
+/** MySQL deadlock (1213): P2034 from a Prisma query, P2010 from a raw one. */
+const isDeadlock = (error: any): boolean =>
+  error?.code === "P2034" ||
+  (error?.code === "P2010" && String(error?.meta?.code) === "1213");
+
 @Injectable()
 export class PrismaService
   extends PrismaClient
@@ -38,6 +43,10 @@ export class PrismaService
         "Product",
         "BankAccount",
         "MoneyTransfer",
+        "StockTransfer",
+        "Warehouse",
+        "Branch",
+        "TaxRate",
         "Expense",
         "Income",
         "Setting",
@@ -94,17 +103,33 @@ export class PrismaService
   }
 
   /**
-   * Interactive transactions collect their audit rows and write them only after commit.
+   * Interactive transactions collect their audit rows and write them only after commit, and are
+   * run again when the database picked them as the victim of a deadlock.
    * Array-form transactions are passed through unchanged.
    */
   private wrapTransactions() {
     const original = (this.$transaction as any).bind(this);
     (this as any).$transaction = async (arg: any, options?: any) => {
       if (typeof arg !== "function") return original(arg, options);
-      const buffer = { rows: [] as any[] };
-      const result = await auditTxBuffer.run(buffer, () =>
-        original(arg, options),
-      );
+      let buffer = { rows: [] as any[] };
+      const run = () => {
+        buffer = { rows: [] };
+        return auditTxBuffer.run(buffer, () => original(arg, options));
+      };
+      let result: any;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          result = await run();
+          break;
+        } catch (error) {
+          // Two bills with the same products saved at the same moment: MySQL rolls one of them
+          // back completely, so it is simply run again
+          if (attempt >= 5 || !isDeadlock(error)) throw error;
+          await new Promise((r) =>
+            setTimeout(r, attempt * 40 + Math.random() * 60),
+          );
+        }
+      }
       if (buffer.rows.length > 0) {
         try {
           await this.auditLog.createMany({ data: buffer.rows });

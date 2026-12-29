@@ -1,12 +1,19 @@
 import { reverseAverageCost, updateAverageCost } from "./stock-ledger.helper";
 
 /** In-memory product + stock so receive/reverse can be chained like the real flow. */
-function makeTx(averageCost: number | null, onHand: number) {
+function makeTx(
+  averageCost: number | null,
+  onHand: number,
+  purchasePrice: number | null = null,
+) {
   const state = { averageCost, onHand };
   const tx = {
     state,
     product: {
-      findUnique: jest.fn(async () => ({ averageCost: state.averageCost })),
+      findUnique: jest.fn(async () => ({
+        averageCost: state.averageCost,
+        purchasePrice,
+      })),
       update: jest.fn(async ({ data }: any) => {
         state.averageCost = data.averageCost;
       }),
@@ -52,6 +59,13 @@ describe("weighted average cost (audit PUR-02)", () => {
     const tx = makeTx(50, 12);
     await reverseAverageCost(tx, 1n, 10, 500);
     expect(tx.product.update).not.toHaveBeenCalled();
+  });
+
+  it("the first purchase does not replace the cost of the opening stock", async () => {
+    // opening stock 90 at the product's price of 5, then 10 bought at 10 -> (450 + 100) / 100
+    const tx = makeTx(null, 90, 5);
+    await updateAverageCost(tx, 1n, 10, 100);
+    expect(tx.state.averageCost).toBe(5.5);
   });
 
   it("does nothing when the product has no average yet", async () => {

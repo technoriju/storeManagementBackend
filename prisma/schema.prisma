@@ -61,6 +61,8 @@ model Warehouse {
   name     String
   code     String?
   address  String?
+  /// Used when a document names no warehouse
+  isDefault Boolean @default(false)
 
   status    String    @default("ACTIVE")
   createdAt DateTime  @default(now())
@@ -74,6 +76,8 @@ model Warehouse {
   sales             Sale[]
   stockBalances     StockBalance[]
   stockTransactions StockTransaction[]
+  transfersFrom     StockTransfer[]    @relation("StockTransferFrom")
+  transfersTo       StockTransfer[]    @relation("StockTransferTo")
 }
 
 model Device {
@@ -314,6 +318,8 @@ model Product {
   purchasePrice  Decimal? @db.Decimal(12, 2)
   /// Weighted average cost per stock (small) unit, maintained from received purchases
   averageCost    Decimal? @db.Decimal(14, 4)
+  /// Cost of the stock from before the first purchase, kept when that purchase sets the average
+  openingCost    Decimal? @db.Decimal(14, 4)
   wholesalePrice Decimal? @db.Decimal(12, 2)
   retailPrice    Decimal? @db.Decimal(12, 2)
 
@@ -346,6 +352,7 @@ model Product {
   purchaseOrderItems  PurchaseOrderItem[]
 
   @@index([name])
+  stockTransferItems StockTransferItem[]
 }
 
 model ProductUnit {
@@ -468,6 +475,8 @@ model Purchase {
   showPreviousBalance Boolean? @default(false)
   paymentStatus String?  @default("Unpaid")
   notes         String?  @db.Text
+  /// GST of this bill is IGST (supplier in another state); false = CGST + SGST
+  isInterState  Boolean  @default(false)
 
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
@@ -598,6 +607,8 @@ model Sale {
   showPreviousBalance Boolean? @default(false)
   paymentStatus String?  @default("Unpaid")
   notes         String?  @db.Text
+  /// GST of this bill is IGST (customer in another state); false = CGST + SGST
+  isInterState  Boolean  @default(false)
 
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
@@ -722,6 +733,8 @@ model Quotation {
   shipping        Decimal         @db.Decimal(12, 2) @default(0)
   grandTotal      Decimal         @db.Decimal(12, 2)
   notes           String?         @db.Text
+  /// Bill made from this quotation
+  saleId          BigInt?         @unique
   createdAt       DateTime        @default(now())
   updatedAt       DateTime        @updatedAt
   deletedAt       DateTime?
@@ -767,6 +780,8 @@ model PurchaseOrder {
   shipping      Decimal             @db.Decimal(12, 2) @default(0)
   grandTotal    Decimal             @db.Decimal(12, 2)
   notes         String?             @db.Text
+  /// Purchase bill made from this order
+  purchaseId    BigInt?             @unique
   createdAt     DateTime            @default(now())
   updatedAt     DateTime            @updatedAt
   deletedAt     DateTime?
@@ -808,6 +823,8 @@ model Payment {
   customerId      Int?
   supplierId      Int?
   bankAccountId   Int?
+  /// Purchase bill this payment was made with: a supplier uses the same bill number again next year
+  purchaseId      BigInt?
   clientRequestId String?  @unique
 
   status    String    @default("ACTIVE")
@@ -832,6 +849,10 @@ model Expense {
   category    String
   description String?
   reference   String?
+  paymentMethod String?
+  bankAccountId Int?
+  /// Salary slip this expense was made from
+  payrollId   Int?     @unique
 
   status    String    @default("ACTIVE")
   createdAt DateTime  @default(now())
@@ -839,6 +860,8 @@ model Expense {
   deletedAt DateTime?
   version   Int       @default(1)
   deviceId  String?
+  /// Idempotency key: a create sent again after a lost answer returns the saved record
+  clientRequestId String? @unique
 
   branch Branch @relation(fields: [branchId], references: [id])
   user   User   @relation(fields: [userId], references: [id])
@@ -865,6 +888,8 @@ model Income {
   category    String
   description String?
   reference   String?
+  paymentMethod String?
+  bankAccountId Int?
 
   status    String    @default("ACTIVE")
   createdAt DateTime  @default(now())
@@ -872,6 +897,8 @@ model Income {
   deletedAt DateTime?
   version   Int       @default(1)
   deviceId  String?
+  /// Idempotency key: a create sent again after a lost answer returns the saved record
+  clientRequestId String? @unique
 
   branch Branch? @relation(fields: [branchId], references: [id])
   user   User?   @relation(fields: [userId], references: [id])
@@ -899,6 +926,9 @@ model BankAccount {
   accountType    String    @default("BANK") // "BANK" or "CASH"
   openingBalance Decimal   @default(0.00) @db.Decimal(12, 2)
   currentBalance Decimal   @default(0.00) @db.Decimal(12, 2)
+  /// Real balance the owner typed in; only entries made after it move or appear in the account
+  linkStartAt      DateTime?
+  linkStartBalance Decimal?  @db.Decimal(12, 2)
   status         String    @default("ACTIVE")
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
@@ -924,6 +954,8 @@ model MoneyTransfer {
   deletedAt      DateTime?
   version        Int       @default(1)
   deviceId       String?
+  /// Idempotency key: a create sent again after a lost answer returns the saved record
+  clientRequestId String? @unique
 
   fromAccount    BankAccount @relation("TransferFromAccount", fields: [fromAccountId], references: [id])
   toAccount      BankAccount @relation("TransferToAccount", fields: [toAccountId], references: [id])
@@ -948,6 +980,8 @@ model StockTransaction {
   unitId       Int?
   unitQuantity Decimal @db.Decimal(12, 4)
   baseQuantity Decimal @db.Decimal(12, 4)
+  /// Cost of one stock unit that was typed in with the goods (Add Stock)
+  unitCost     Decimal? @db.Decimal(14, 4)
 
   status    String    @default("ACTIVE")
   createdAt DateTime  @default(now())
@@ -1030,6 +1064,19 @@ model Setting {
 // ==========================================
 // SYNC LOGIC & AUDIT
 // ==========================================
+
+/// Closing figures of a financial year, saved at the moment the owner closed it
+model YearClosing {
+  id        Int      @id @default(autoincrement())
+  /// Calendar year the financial year starts in
+  year      Int
+  /// JSON: rows of { group, item, amount }
+  figures   String   @db.LongText
+  userId    Int?
+  createdAt DateTime @default(now())
+
+  @@index([year])
+}
 
 model SyncQueue {
   id          BigInt  @id @default(autoincrement())
@@ -1272,4 +1319,38 @@ model Payroll {
   employee Employee @relation(fields: [employeeId], references: [id])
 
   @@index([employeeId, month, year])
+}
+
+model StockTransfer {
+  id              BigInt    @id @default(autoincrement())
+  transferDate    DateTime
+  fromWarehouseId Int
+  toWarehouseId   Int
+  userId          Int?
+  notes           String?   @db.Text
+  status          String    @default("COMPLETED")
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  deletedAt       DateTime?
+  version         Int       @default(1)
+  deviceId        String?
+  /// Idempotency key: a create sent again after a lost answer returns the saved record
+  clientRequestId String?   @unique
+
+  fromWarehouse Warehouse           @relation("StockTransferFrom", fields: [fromWarehouseId], references: [id])
+  toWarehouse   Warehouse           @relation("StockTransferTo", fields: [toWarehouseId], references: [id])
+  items         StockTransferItem[]
+}
+
+model StockTransferItem {
+  id           BigInt  @id @default(autoincrement())
+  transferId   BigInt
+  productId    BigInt
+  quantity     Decimal @db.Decimal(12, 4)
+  unitType     String  @default("base")
+  /// Exact stock quantity (base unit) moved by this line
+  baseQuantity Decimal @db.Decimal(12, 4)
+
+  transfer StockTransfer @relation(fields: [transferId], references: [id])
+  product  Product       @relation(fields: [productId], references: [id])
 }

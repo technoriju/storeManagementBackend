@@ -5,6 +5,7 @@ import {
   IsBoolean,
   IsNumber,
   IsEnum,
+  Min,
 } from "class-validator";
 import { IsNumericId } from "../../../common/validators/is-numeric-id.validator";
 
@@ -113,16 +114,19 @@ export class CreateProductsDto {
   reorderLevel?: number;
 
   @ApiPropertyOptional()
+  @Min(0, { message: "Prices cannot be negative" })
   @IsNumber()
   @IsOptional()
   purchasePrice?: number;
 
   @ApiPropertyOptional()
+  @Min(0, { message: "Prices cannot be negative" })
   @IsNumber()
   @IsOptional()
   wholesalePrice?: number;
 
   @ApiPropertyOptional()
+  @Min(0, { message: "Prices cannot be negative" })
   @IsNumber()
   @IsOptional()
   retailPrice?: number;
@@ -137,10 +141,12 @@ export class CreateProductsDto {
   id?: any;
 
   @IsOptional()
+  @Min(0, { message: "Prices cannot be negative" })
   @IsNumber()
   price?: number;
 
   @IsOptional()
+  @Min(0, { message: "Prices cannot be negative" })
   @IsNumber()
   cost?: number;
 

@@ -60,6 +60,11 @@ export function validateDocumentTotals(
         `${label} line ${i + 1}: price, discount and tax cannot be negative`,
       );
     }
+    if (d > q * p + 0.01) {
+      throw new BadRequestException(
+        `${label} line ${i + 1}: the discount ${d.toFixed(2)} is more than the price ${(q * p).toFixed(2)}`,
+      );
+    }
     const expected = Math.max(0, q * p - d) + t;
     if (!close(num(it.total), expected, 0.05 + expected * 0.0005)) {
       throw new BadRequestException(
@@ -113,6 +118,11 @@ export function validateDocumentTotals(
     shipping = num(dto.shipping);
     if (shipping < 0)
       throw new BadRequestException(`${label}: shipping cannot be negative`);
+  }
+  if (beforeShipping + shipping < -tolDoc) {
+    throw new BadRequestException(
+      `${label}: the discount ${discountTotal.toFixed(2)} is more than the amount of the bill`,
+    );
   }
   const expectedGrand = Math.max(0, beforeShipping + shipping);
   if (!close(grandTotal, expectedGrand, tolDoc + expectedGrand * 0.0005)) {

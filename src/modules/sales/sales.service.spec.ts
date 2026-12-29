@@ -36,6 +36,7 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
       create: jest.fn(),
     },
     payment: {
+      findMany: jest.fn().mockResolvedValue([]),
       updateMany: jest.fn(),
       delete: jest.fn(),
       update: jest.fn(),
@@ -267,6 +268,43 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
       });
       expect(mockTx.saleItem.createMany).toHaveBeenCalled();
     });
+
+    describe("bill number", () => {
+      const stored = {
+        id: 100n,
+        invoiceNumber: "SL-1",
+        customerId: null,
+        warehouseId: 1,
+        status: "Completed",
+        subTotal: 100,
+        grandTotal: 100,
+        paid: 0,
+        deletedAt: null,
+        items: [],
+      };
+
+      it("saves a changed number", async () => {
+        mockPrisma.sale.findFirst.mockImplementation(async ({ where }: any) =>
+          where.invoiceNumber ? null : stored,
+        );
+        mockTx.sale.update.mockResolvedValue(stored);
+        await service.update(100n, { invoiceNumber: "SL-2" } as any);
+        expect(mockTx.sale.update).toHaveBeenCalledWith({
+          where: { id: 100n },
+          data: { invoiceNumber: "SL-2" },
+        });
+      });
+
+      it("refuses a number that another sale has", async () => {
+        mockPrisma.sale.findFirst.mockImplementation(async ({ where }: any) =>
+          where.invoiceNumber ? { id: 101n } : stored,
+        );
+        await expect(
+          service.update(100n, { invoiceNumber: "SL-2" } as any),
+        ).rejects.toThrow(/already exists/);
+        expect(mockTx.sale.update).not.toHaveBeenCalled();
+      });
+    });
   });
 
   describe("findAll & findOne (Product enrichment)", () => {
@@ -320,6 +358,33 @@ describe("SalesService - Delete and Update Stock Adjustments", () => {
       expect(product.unitName).toBe("Piece");
       expect(product.brandName).toBe("PlasticCo");
       expect(product.subUnitName).toBe("Box");
+    });
+
+    it("keeps the unit a line was saved in, whatever its price", async () => {
+      const line = {
+        productId: 10n,
+        unitPrice: 12,
+        unit: "Box",
+        unitType: "base",
+        conversionRate: 10,
+        product: {
+          id: 10n,
+          baseUnit: { name: "Box" },
+          subUnit: { name: "Pcs" },
+          conversionRate: 10,
+          wholesalePrice: 100,
+        },
+      };
+      mockPrisma.sale.findFirst.mockResolvedValue({
+        id: 1n,
+        items: [{ ...line, baseQuantity: 1 }, line],
+      });
+
+      const result: any = await service.findOne(1n);
+      expect(result.items[0].unitType).toBe("base");
+      expect(result.items[0].unit).toBe("Box");
+      // Rows saved before baseQuantity existed still get the unit from the price
+      expect(result.items[1].unitType).toBe("sub");
     });
   });
 });

@@ -3,7 +3,14 @@ import {
   NotFoundException,
   ConflictException,
 } from "@nestjs/common";
+import { assertYearOpen } from "../../common/financial-year";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
+import { requestContext } from "../../common/request-context";
+import { normalizePaymentMethod } from "../payments/payment-types";
+import {
+  accountForMethod,
+  moveAccount,
+} from "../payments/payment-account.helper";
 import { CreateIncomeDto } from "./dto/create-income.dto";
 import { UpdateIncomeDto } from "./dto/update-income.dto";
 import { CreateIncomeCategoryDto } from "./dto/create-income-category.dto";
@@ -18,13 +25,22 @@ export class IncomesService {
   // ==========================================
 
   async create(createIncomeDto: CreateIncomeDto) {
+    const { clientRequestId } = createIncomeDto;
+    if (clientRequestId) {
+      const saved = await this.prisma.income.findUnique({
+        where: { clientRequestId },
+      });
+      if (saved) return saved;
+    }
+
     let branchId = createIncomeDto.branchId;
     if (!branchId) {
       const defaultBranch = await this.prisma.branch.findFirst();
       branchId = defaultBranch ? defaultBranch.id : 1;
     }
 
-    let userId = createIncomeDto.userId;
+    let userId =
+      createIncomeDto.userId ?? requestContext.getStore()?.userId ?? undefined;
     if (!userId) {
       const defaultUser = await this.prisma.user.findFirst();
       userId = defaultUser ? defaultUser.id : 1;
@@ -34,22 +50,32 @@ export class IncomesService {
       ? new Date(createIncomeDto.incomeDate)
       : new Date();
 
-    return this.prisma.income.create({
-      data: {
-        amount: createIncomeDto.amount,
-        category: createIncomeDto.category,
-        description: createIncomeDto.description || null,
-        reference: createIncomeDto.reference || null,
-        incomeDate,
-        branchId,
-        userId,
-        status: createIncomeDto.status || "ACTIVE",
-        deviceId: createIncomeDto.deviceId || null,
-      },
-      include: {
-        branch: { select: { id: true, name: true } },
-        user: { select: { id: true, fullName: true, email: true } },
-      },
+    const paymentMethod = normalizePaymentMethod(createIncomeDto.paymentMethod);
+
+    return this.prisma.$transaction(async (tx) => {
+      await assertYearOpen(tx, incomeDate);
+      const bankAccountId = await accountForMethod(tx, paymentMethod);
+      await moveAccount(tx, bankAccountId, Number(createIncomeDto.amount));
+      return tx.income.create({
+        data: {
+          paymentMethod,
+          bankAccountId,
+          amount: createIncomeDto.amount,
+          category: createIncomeDto.category,
+          description: createIncomeDto.description || null,
+          reference: createIncomeDto.reference || null,
+          incomeDate,
+          branchId,
+          userId,
+          status: createIncomeDto.status || "ACTIVE",
+          deviceId: createIncomeDto.deviceId || null,
+          clientRequestId: clientRequestId || null,
+        },
+        include: {
+          branch: { select: { id: true, name: true } },
+          user: { select: { id: true, fullName: true, email: true } },
+        },
+      });
     });
   }
 
@@ -121,7 +147,7 @@ export class IncomesService {
   }
 
   async update(id: string | number, updateIncomeDto: UpdateIncomeDto) {
-    await this.findOne(id);
+    const income = await this.findOne(id);
 
     const updateData: any = {
       version: { increment: 1 },
@@ -145,26 +171,68 @@ export class IncomesService {
     if (updateIncomeDto.userId !== undefined)
       updateData.userId = updateIncomeDto.userId;
 
-    return this.prisma.income.update({
-      where: { id: BigInt(id) },
-      data: updateData,
-      include: {
-        branch: { select: { id: true, name: true } },
-        user: { select: { id: true, fullName: true, email: true } },
-      },
+    if (updateIncomeDto.paymentMethod !== undefined)
+      updateData.paymentMethod = normalizePaymentMethod(
+        updateIncomeDto.paymentMethod,
+      );
+
+    return this.prisma.$transaction(async (tx) => {
+      await assertYearOpen(tx, income.incomeDate, updateData.incomeDate);
+      // Only an income that is already on an account moves one
+      if (income.bankAccountId) {
+        const account =
+          updateData.paymentMethod !== undefined &&
+          updateData.paymentMethod !== income.paymentMethod
+            ? await accountForMethod(tx, updateData.paymentMethod)
+            : income.bankAccountId;
+        updateData.bankAccountId = account;
+        await moveAccount(
+          tx,
+          income.bankAccountId,
+          -Number(income.amount),
+          income.createdAt,
+        );
+        await moveAccount(
+          tx,
+          account,
+          Number(updateData.amount ?? income.amount),
+          income.createdAt,
+        );
+      }
+      return tx.income.update({
+        where: { id: BigInt(id) },
+        data: updateData,
+        include: {
+          branch: { select: { id: true, name: true } },
+          user: { select: { id: true, fullName: true, email: true } },
+        },
+      });
     });
   }
 
   async remove(id: string | number) {
-    await this.findOne(id);
+    const income = await this.findOne(id);
 
-    return this.prisma.income.update({
-      where: { id: BigInt(id) },
-      data: {
-        deletedAt: new Date(),
-        status: "DELETED",
-        version: { increment: 1 },
-      },
+    return this.prisma.$transaction(async (tx) => {
+      // Claim the row so a double delete cannot move the account twice
+      const claimed = await tx.income.updateMany({
+        where: { id: BigInt(id), deletedAt: null },
+        data: {
+          deletedAt: new Date(),
+          status: "DELETED",
+          version: { increment: 1 },
+        },
+      });
+      if (claimed.count !== 1)
+        throw new NotFoundException(`Income with ID ${id} not found`);
+      await assertYearOpen(tx, income.incomeDate);
+      await moveAccount(
+        tx,
+        income.bankAccountId,
+        -Number(income.amount),
+        income.createdAt,
+      );
+      return { ...income, deletedAt: new Date(), status: "DELETED" };
     });
   }
 

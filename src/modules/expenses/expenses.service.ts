@@ -3,11 +3,21 @@ import {
   NotFoundException,
   ConflictException,
 } from "@nestjs/common";
+import { assertYearOpen } from "../../common/financial-year";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
+import { requestContext } from "../../common/request-context";
+import { normalizePaymentMethod } from "../payments/payment-types";
+import {
+  accountForMethod,
+  moveAccount,
+} from "../payments/payment-account.helper";
 import { CreateExpenseDto } from "./dto/create-expense.dto";
 import { UpdateExpenseDto } from "./dto/update-expense.dto";
 import { CreateExpenseCategoryDto } from "./dto/create-expense-category.dto";
 import { UpdateExpenseCategoryDto } from "./dto/update-expense-category.dto";
+
+const SALARY_EXPENSE =
+  "This expense was made from a salary slip. Change or delete the salary slip instead.";
 
 @Injectable()
 export class ExpensesService {
@@ -18,13 +28,22 @@ export class ExpensesService {
   // ==========================================
 
   async create(createExpenseDto: CreateExpenseDto) {
+    const { clientRequestId } = createExpenseDto;
+    if (clientRequestId) {
+      const saved = await this.prisma.expense.findUnique({
+        where: { clientRequestId },
+      });
+      if (saved) return saved;
+    }
+
     let branchId = createExpenseDto.branchId;
     if (!branchId) {
       const defaultBranch = await this.prisma.branch.findFirst();
       branchId = defaultBranch ? defaultBranch.id : 1;
     }
 
-    let userId = createExpenseDto.userId;
+    let userId =
+      createExpenseDto.userId ?? requestContext.getStore()?.userId ?? undefined;
     if (!userId) {
       const defaultUser = await this.prisma.user.findFirst();
       userId = defaultUser ? defaultUser.id : 1;
@@ -34,22 +53,34 @@ export class ExpensesService {
       ? new Date(createExpenseDto.expenseDate)
       : new Date();
 
-    return this.prisma.expense.create({
-      data: {
-        amount: createExpenseDto.amount,
-        category: createExpenseDto.category,
-        description: createExpenseDto.description || null,
-        reference: createExpenseDto.reference || null,
-        expenseDate,
-        branchId,
-        userId,
-        status: createExpenseDto.status || "ACTIVE",
-        deviceId: createExpenseDto.deviceId || null,
-      },
-      include: {
-        branch: { select: { id: true, name: true } },
-        user: { select: { id: true, fullName: true, email: true } },
-      },
+    const paymentMethod = normalizePaymentMethod(
+      createExpenseDto.paymentMethod,
+    );
+
+    return this.prisma.$transaction(async (tx) => {
+      await assertYearOpen(tx, expenseDate);
+      const bankAccountId = await accountForMethod(tx, paymentMethod);
+      await moveAccount(tx, bankAccountId, -Number(createExpenseDto.amount));
+      return tx.expense.create({
+        data: {
+          paymentMethod,
+          bankAccountId,
+          amount: createExpenseDto.amount,
+          category: createExpenseDto.category,
+          description: createExpenseDto.description || null,
+          reference: createExpenseDto.reference || null,
+          expenseDate,
+          branchId,
+          userId,
+          status: createExpenseDto.status || "ACTIVE",
+          deviceId: createExpenseDto.deviceId || null,
+          clientRequestId: clientRequestId || null,
+        },
+        include: {
+          branch: { select: { id: true, name: true } },
+          user: { select: { id: true, fullName: true, email: true } },
+        },
+      });
     });
   }
 
@@ -121,7 +152,8 @@ export class ExpensesService {
   }
 
   async update(id: string | number, updateExpenseDto: UpdateExpenseDto) {
-    await this.findOne(id);
+    const expense = await this.findOne(id);
+    if (expense.payrollId) throw new ConflictException(SALARY_EXPENSE);
 
     const updateData: any = {
       version: { increment: 1 },
@@ -145,26 +177,69 @@ export class ExpensesService {
     if (updateExpenseDto.userId !== undefined)
       updateData.userId = updateExpenseDto.userId;
 
-    return this.prisma.expense.update({
-      where: { id: BigInt(id) },
-      data: updateData,
-      include: {
-        branch: { select: { id: true, name: true } },
-        user: { select: { id: true, fullName: true, email: true } },
-      },
+    if (updateExpenseDto.paymentMethod !== undefined)
+      updateData.paymentMethod = normalizePaymentMethod(
+        updateExpenseDto.paymentMethod,
+      );
+
+    return this.prisma.$transaction(async (tx) => {
+      await assertYearOpen(tx, expense.expenseDate, updateData.expenseDate);
+      // Only an expense that is already on an account moves one
+      if (expense.bankAccountId) {
+        const account =
+          updateData.paymentMethod !== undefined &&
+          updateData.paymentMethod !== expense.paymentMethod
+            ? await accountForMethod(tx, updateData.paymentMethod)
+            : expense.bankAccountId;
+        updateData.bankAccountId = account;
+        await moveAccount(
+          tx,
+          expense.bankAccountId,
+          Number(expense.amount),
+          expense.createdAt,
+        );
+        await moveAccount(
+          tx,
+          account,
+          -Number(updateData.amount ?? expense.amount),
+          expense.createdAt,
+        );
+      }
+      return tx.expense.update({
+        where: { id: BigInt(id) },
+        data: updateData,
+        include: {
+          branch: { select: { id: true, name: true } },
+          user: { select: { id: true, fullName: true, email: true } },
+        },
+      });
     });
   }
 
   async remove(id: string | number) {
-    await this.findOne(id);
+    const expense = await this.findOne(id);
+    if (expense.payrollId) throw new ConflictException(SALARY_EXPENSE);
 
-    return this.prisma.expense.update({
-      where: { id: BigInt(id) },
-      data: {
-        deletedAt: new Date(),
-        status: "DELETED",
-        version: { increment: 1 },
-      },
+    return this.prisma.$transaction(async (tx) => {
+      // Claim the row so a double delete cannot move the account twice
+      const claimed = await tx.expense.updateMany({
+        where: { id: BigInt(id), deletedAt: null },
+        data: {
+          deletedAt: new Date(),
+          status: "DELETED",
+          version: { increment: 1 },
+        },
+      });
+      if (claimed.count !== 1)
+        throw new NotFoundException(`Expense with ID ${id} not found`);
+      await assertYearOpen(tx, expense.expenseDate);
+      await moveAccount(
+        tx,
+        expense.bankAccountId,
+        Number(expense.amount),
+        expense.createdAt,
+      );
+      return { ...expense, deletedAt: new Date(), status: "DELETED" };
     });
   }
 

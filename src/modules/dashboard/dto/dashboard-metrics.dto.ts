@@ -42,5 +42,9 @@ export interface DashboardMetricsDto {
   hourlySalesData: ChartPointDto[];
   weeklySalesData: ChartPointDto[];
   monthlySalesData: ChartPointDto[];
+  /** Last 30 days, one point per day */
+  dailySalesData: ChartPointDto[];
+  /** Last 12 months */
+  yearlySalesData: ChartPointDto[];
   customerDistribution: CustomerDistributionDto;
 }

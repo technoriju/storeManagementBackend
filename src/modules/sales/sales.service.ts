@@ -6,6 +6,12 @@ import {
   ConflictException,
 } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
+import { resolveInterState } from "../../common/gst";
+import { assertYearOpen } from "../../common/financial-year";
+import {
+  linkSourceDocument,
+  unlinkSourceDocument,
+} from "../../common/converted-document";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateSaleDto } from "./dto/create-sale.dto";
 import { UpdateSaleDto } from "./dto/update-sale.dto";
@@ -21,13 +27,30 @@ import {
   resolveLineUnit,
   round4,
   strictStockEnabled,
+  stockUnitCost,
 } from "../inventory/stock-ledger.helper";
 import {
   derivePaymentState,
   validateDocumentTotals,
 } from "../../common/money/document-totals";
-import { applyAdvance, linkAmount } from "../payments/allocation.helper";
-import { normalizePaymentMethod } from "../payments/payment-types";
+import {
+  allocateToOpenDocuments,
+  isAdjustment,
+  linkAmount,
+  lockParties,
+  money,
+} from "../payments/allocation.helper";
+import { attachCashReceived } from "../payments/cash-received.helper";
+import {
+  loadDocumentPayments,
+  moneyDate,
+  moveBillMoney,
+  recordBalanceAdjustment,
+  releaseOtherDocuments,
+  renumberPayments,
+  resolveEditedCash,
+  settleDocument,
+} from "../payments/settlement.helper";
 import { voidPayments } from "../payments/payment-void.helper";
 
 /** Permission required to change a customer's running balance from a sale (audit SAL-02). */
@@ -58,6 +81,7 @@ export class SalesService {
       paymentAmount,
       paymentMethod,
       balanceAdjustment,
+      cashReceived,
       clientRequestId,
       ...saleData
     } = createSaleDto as any;
@@ -79,8 +103,9 @@ export class SalesService {
       "paid",
       "due",
       "paymentAmount",
+      "cashReceived",
     ]) {
-      const v = k === "paymentAmount" ? paymentAmount : (saleData as any)[k];
+      const v = (createSaleDto as any)[k];
       if (v !== undefined && v !== null && Number(v) < 0) {
         throw new BadRequestException(`${k} cannot be negative`);
       }
@@ -96,7 +121,7 @@ export class SalesService {
       });
       if (already) {
         try {
-          return await this.findOne(already.id);
+          return await this.withShortages(await this.findOne(already.id));
         } catch (_) {
           return this.formatSale(already);
         }
@@ -106,6 +131,9 @@ export class SalesService {
     let created: any;
     try {
       created = await this.prisma.$transaction(async (tx) => {
+        await lockParties(tx, "sale", [saleData.customerId]);
+        await assertYearOpen(tx, saleData.saleDate);
+
         // 1. Resolve units: stock is held in the base unit (audit SAL-04)
         const resolvedItems: any[] = [];
         for (const item of items) {
@@ -117,10 +145,7 @@ export class SalesService {
           if (!product || product.deletedAt)
             throw new NotFoundException(`Product ${item.productId} not found`);
           const unit = resolveLineUnit(product, item);
-          const avgCost =
-            product.averageCost !== null && product.averageCost !== undefined
-              ? Number(product.averageCost)
-              : null;
+          const avgCost = stockUnitCost(product);
           resolvedItems.push({
             ...item,
             productId: prodId,
@@ -156,6 +181,7 @@ export class SalesService {
         }
 
         let resolvedCustomerId: number | null = null;
+        let customerGstin: string | null = null;
         if (saleData.customerId) {
           const cust = await tx.customer.findUnique({
             where: { id: saleData.customerId },
@@ -165,51 +191,50 @@ export class SalesService {
               `Customer ${saleData.customerId} not found`,
             );
           resolvedCustomerId = cust.id;
+          customerGstin = cust.gstin;
         }
 
         // Customer balance adjustment (audit SAL-02). Only an explicit `balanceAdjustment` changes
-        // the customer's balance, and only for a user with the permission. Without one, the stored
-        // previous due is set to the real balance so the ledger never "resets" to a stale figure.
+        // the customer's balance, and only for a user with the permission. The previous due and
+        // the advance shown on the bill come from the ledger, not from what the app remembered.
+        const grandTotalNum = Number(saleData.grandTotal || 0);
         let adjDelta = 0;
+        let previousDueVal = Number(saleData.previousDue || 0);
+        let advanceVal = Number(saleData.advancePayment || 0);
+        // What the app counted as covered by the advance: that part was not received in cash
+        const claimedAdvance =
+          resolvedCustomerId && Boolean(saleData.showPreviousBalance)
+            ? Math.min(Math.max(0, advanceVal), grandTotalNum)
+            : 0;
         if (resolvedCustomerId && Boolean(saleData.showPreviousBalance)) {
           const currentCust: any = await (tx as any).customer.findUnique({
             where: { id: resolvedCustomerId },
             select: { outstandingBalance: true },
           });
-          const priorBal = Number(currentCust?.outstandingBalance || 0);
-          adjDelta =
-            balanceAdjustment !== undefined && balanceAdjustment !== null
-              ? Number(balanceAdjustment)
-              : 0;
-
-          if (Math.abs(adjDelta) > 0.001) {
-            if (!canAdjustCustomerBalance(user)) {
-              throw new ForbiddenException(
-                `Changing a customer's previous balance requires the '${BALANCE_ADJUST_PERMISSION}' permission`,
-              );
-            }
-          } else {
-            const enteredPrev =
-              Number(saleData.previousDue || 0) -
-              Number(saleData.advancePayment || 0);
-            if (Math.abs(enteredPrev - priorBal) > 0.001) {
-              saleData.previousDue = Number(
-                (priorBal + Number(saleData.advancePayment || 0)).toFixed(2),
-              );
-            }
+          adjDelta = Number(balanceAdjustment || 0);
+          if (Math.abs(adjDelta) > 0.001 && !canAdjustCustomerBalance(user)) {
+            throw new ForbiddenException(
+              `Changing a customer's previous balance requires the '${BALANCE_ADJUST_PERMISSION}' permission`,
+            );
           }
+          const prior = money(
+            Number(currentCust?.outstandingBalance || 0) + adjDelta,
+          );
+          previousDueVal = Math.max(0, prior);
+          advanceVal = Math.min(Math.max(0, advanceVal), Math.max(0, -prior));
         }
 
-        const grandTotalNum = Number(saleData.grandTotal || 0);
-        const paidVal =
-          saleData.paid !== undefined
-            ? Number(saleData.paid)
-            : Number(paymentAmount || 0);
+        // Cash received with the sale: the full amount less what the advance was said to cover
+        const targetPay =
+          paymentAmount !== undefined && Number(paymentAmount) > 0
+            ? Number(paymentAmount)
+            : Number(saleData.paid || 0);
+        const cash =
+          cashReceived !== undefined && cashReceived !== null
+            ? money(cashReceived)
+            : Math.max(0, money(targetPay - claimedAdvance));
         // due / paymentStatus are derived, never taken from the client (audit SAL-03)
-        const { due: dueVal, paymentStatus: payStatus } = derivePaymentState(
-          grandTotalNum,
-          paidVal,
-        );
+        const paidVal = Math.min(cash, grandTotalNum);
 
         // 3. Create Sale
         const sale = await tx.sale.create({
@@ -224,18 +249,16 @@ export class SalesService {
             shipping,
             grandTotal: grandTotalNum,
             paid: paidVal,
-            due: dueVal,
-            previousDue:
-              saleData.previousDue !== undefined
-                ? Number(saleData.previousDue)
-                : 0,
-            advancePayment:
-              saleData.advancePayment !== undefined
-                ? Number(saleData.advancePayment)
-                : 0,
+            ...derivePaymentState(grandTotalNum, paidVal),
+            previousDue: previousDueVal,
+            advancePayment: advanceVal,
             showPreviousBalance: Boolean(saleData.showPreviousBalance),
-            paymentStatus: payStatus,
             notes: saleData.notes || null,
+            isInterState: await resolveInterState(
+              tx,
+              saleData.isInterState,
+              customerGstin,
+            ),
             branchId: resolvedBranchId,
             warehouseId: resolvedWarehouseId,
             customerId: resolvedCustomerId,
@@ -258,6 +281,13 @@ export class SalesService {
           },
           include: { items: true },
         });
+
+        await linkSourceDocument(
+          tx,
+          "quotation",
+          saleData.quotationId,
+          sale.id,
+        );
 
         // 4. Stock moves only for posted statuses (Completed)
         if (resolvedWarehouseId && isStockedStatus(sale.status)) {
@@ -288,74 +318,33 @@ export class SalesService {
           }
         }
 
-        // 5. Advance: link the customer's unallocated payments with an allocated amount; payments
-        //    themselves are never split or edited (audit PAY-01)
-        const advPaymentVal =
-          saleData.advancePayment !== undefined
-            ? Number(saleData.advancePayment)
-            : 0;
-        const isAdvanceApplied = Boolean(
-          saleData.showPreviousBalance && advPaymentVal > 0,
-        );
-        let advUsed = isAdvanceApplied
-          ? Math.min(advPaymentVal, grandTotalNum)
-          : 0;
-        if (resolvedCustomerId && advUsed > 0) {
-          advUsed = await applyAdvance(
-            tx,
-            "sale",
-            resolvedCustomerId,
-            sale.id,
-            advUsed,
-          );
-        } else {
-          advUsed = 0;
-        }
-
-        // Fresh payment received with the sale (excluding the applied advance)
-        const targetPay =
-          paymentAmount !== undefined && Number(paymentAmount) > 0
-            ? Number(paymentAmount)
-            : Number(paidVal || 0);
-        const validPayAmount = Math.max(
-          0,
-          Number((targetPay - advUsed).toFixed(2)),
-        );
-        if (validPayAmount > 0) {
-          const payment = await tx.payment.create({
-            data: {
-              paymentDate: new Date(),
-              amount: validPayAmount,
-              paymentMethod: normalizePaymentMethod(paymentMethod),
-              referenceNumber: sale.invoiceNumber,
-              type: "receive",
-              customerId: resolvedCustomerId,
-            },
-          });
-          await tx.salePayment.create({
-            data: {
-              saleId: sale.id,
-              paymentId: payment.id,
-              allocatedAmount: validPayAmount,
-            },
+        // 5. Record the (already authorised) customer balance adjustment
+        if (resolvedCustomerId && Math.abs(adjDelta) > 0.001) {
+          await recordBalanceAdjustment(tx, "sale", {
+            doc: sale,
+            partyId: resolvedCustomerId,
+            amount: adjDelta,
           });
         }
 
-        // 6. Record the (already authorised) customer balance adjustment
-        if (
-          resolvedCustomerId &&
-          Boolean(saleData.showPreviousBalance) &&
-          Math.abs(adjDelta) > 0.001
-        ) {
-          await tx.payment.create({
+        // 6. Advance and cash (payments are never split - audit PAY-01)
+        const settledPaid = await settleDocument(tx, "sale", {
+          doc: sale,
+          payments: { own: [], others: [] },
+          partyId: resolvedCustomerId,
+          billTotal: grandTotalNum,
+          posted: isStockedStatus(sale.status),
+          cash,
+          advance: claimedAdvance > 0 ? advanceVal : undefined,
+          paymentMethod,
+          paymentDate: moneyDate(sale.saleDate),
+        });
+        if (Math.abs(settledPaid - paidVal) > 0.001) {
+          await tx.sale.update({
+            where: { id: sale.id },
             data: {
-              paymentDate: new Date(),
-              amount: Math.abs(adjDelta),
-              paymentMethod: "adjustment",
-              referenceNumber: sale.invoiceNumber,
-              type: adjDelta > 0 ? "pay" : "receive",
-              notes: `Mutual balance adjustment (${adjDelta > 0 ? "+" : "-"}Rs ${Math.abs(adjDelta).toFixed(2)}) on ${sale.invoiceNumber}`,
-              customerId: resolvedCustomerId,
+              paid: settledPaid,
+              ...derivePaymentState(grandTotalNum, settledPaid),
             },
           });
         }
@@ -386,10 +375,36 @@ export class SalesService {
     }
 
     try {
-      return await this.findOne(created.id);
+      return await this.withShortages(await this.findOne(created.id));
     } catch (_) {
       return this.formatSale(created);
     }
+  }
+
+  /**
+   * Two devices can both sell the last piece while they are offline. Both bills are real, so both
+   * are kept; the answer names the products whose stock is now below zero, and the app warns.
+   */
+  private async withShortages(sale: any) {
+    if (!sale?.warehouseId || !isStockedStatus(sale.status)) return sale;
+    const short: any[] =
+      (await this.prisma.stockBalance?.findMany?.({
+        where: {
+          warehouseId: sale.warehouseId,
+          productId: { in: sale.items.map((i: any) => i.productId) },
+          quantity: { lt: 0 },
+        },
+        include: { product: { select: { name: true } } },
+      })) || [];
+    if (short.length === 0) return sale;
+    return {
+      ...sale,
+      stockShortages: short.map((b) => ({
+        productId: Number(b.productId),
+        productName: b.product.name,
+        quantity: Number(b.quantity),
+      })),
+    };
   }
 
   private readonly saleInclude = {
@@ -414,8 +429,24 @@ export class SalesService {
         },
       },
     },
-    payments: { include: { payment: true } },
+    payments: { where: { deletedAt: null }, include: { payment: true } },
   };
+
+  /** Adds `biller`, the name of the user who made the bill. It is kept in the audit log. */
+  private async attachBiller(sales: any[]) {
+    if (sales.length === 0 || !this.prisma.auditLog?.findMany) return;
+    const rows =
+      (await this.prisma.auditLog.findMany({
+        where: {
+          entityType: "Sale",
+          action: "create",
+          entityId: { in: sales.map((s) => String(s.id)) },
+        },
+        select: { entityId: true, user: { select: { fullName: true } } },
+      })) || [];
+    const names = new Map(rows.map((r) => [r.entityId, r.user?.fullName]));
+    for (const s of sales) s.biller = names.get(String(s.id)) ?? null;
+  }
 
   private formatSale(sale: any) {
     if (!sale) return sale;
@@ -439,7 +470,9 @@ export class SalesService {
       const baseRef = Number(prod.wholesalePrice || prod.retailPrice || 0);
       const subRef = cRate > 0 ? baseRef / cRate : baseRef;
       const uPrice = Number(item.unitPrice || 0);
+      // Only old rows (without baseQuantity) need the unit guessed from the price
       const isPriceCloserToSub = Boolean(
+        item.baseQuantity == null &&
         cRate > 1 &&
         subUnitName &&
         baseRef > 0 &&
@@ -560,6 +593,8 @@ export class SalesService {
       }),
     ]);
 
+    await attachCashReceived(this.prisma, "sale", sales);
+    await this.attachBiller(sales);
     const mapped = sales.map((sale) => this.formatSale(sale));
 
     if (hasPagination) {
@@ -586,19 +621,20 @@ export class SalesService {
     } catch (_) {}
 
     const idStr = String(id).trim();
-    const item = await this.prisma.sale.findFirst({
-      where: {
-        deletedAt: null,
-        OR: [
-          ...(saleId !== null ? [{ id: saleId }] : []),
-          { invoiceNumber: idStr },
-        ],
-      },
-      include: this.saleInclude,
-    });
+    const find = (where: Prisma.SaleWhereInput) =>
+      this.prisma.sale.findFirst({
+        where: { ...where, deletedAt: null },
+        include: this.saleInclude,
+      });
+    // The id wins over a sale whose number happens to look like that id
+    const item =
+      (saleId !== null ? await find({ id: saleId }) : null) ??
+      (await find({ invoiceNumber: idStr }));
     if (!item) {
       throw new NotFoundException("Sale not found");
     }
+    await attachCashReceived(this.prisma, "sale", [item]);
+    await this.attachBiller([item]);
     return this.formatSale(item);
   }
 
@@ -629,31 +665,37 @@ export class SalesService {
     const invNum = updateSaleDto.invoiceNumber
       ? String(updateSaleDto.invoiceNumber).trim()
       : null;
-    const existing: any = await this.prisma.sale.findFirst({
-      where: {
-        deletedAt: null,
-        OR: [
-          ...(saleId !== null ? [{ id: saleId }] : []),
-          { invoiceNumber: idStr },
-          ...(invNum ? [{ invoiceNumber: invNum }] : []),
-        ],
-      },
-      include: {
-        items: {
-          where: { deletedAt: null },
-          include: {
-            productUnit: true,
+    const find = (where: Prisma.SaleWhereInput) =>
+      this.prisma.sale.findFirst({
+        where: { ...where, deletedAt: null },
+        include: {
+          items: {
+            where: { deletedAt: null },
+            include: {
+              productUnit: true,
+            },
           },
         },
-      },
-    });
+      });
+    // The id wins; the number is only for a sale the app does not know the id of yet
+    const existing: any =
+      (saleId !== null ? await find({ id: saleId }) : null) ??
+      (await find({ invoiceNumber: idStr })) ??
+      (invNum ? await find({ invoiceNumber: invNum }) : null);
     if (!existing) {
       throw new NotFoundException("Sale not found");
     }
     const targetSaleId = existing.id;
+    const storedCustomerId = existing.customerId;
 
-    const { items, paymentAmount, paymentMethod, ...saleData } =
-      updateSaleDto as any;
+    const {
+      items,
+      paymentAmount,
+      paymentMethod,
+      balanceAdjustment,
+      cashReceived,
+      ...saleData
+    } = updateSaleDto as any;
     const hasItems = Array.isArray(items);
 
     // Same validation as create (audit SAL-07)
@@ -666,8 +708,9 @@ export class SalesService {
       "taxTotal",
       "discountTotal",
       "shipping",
+      "cashReceived",
     ]) {
-      const v = k === "paymentAmount" ? paymentAmount : saleData[k];
+      const v = (updateSaleDto as any)[k];
       if (v !== undefined && v !== null && Number(v) < 0)
         throw new BadRequestException(`${k} cannot be negative`);
     }
@@ -717,7 +760,8 @@ export class SalesService {
       );
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
+      await lockParties(tx, "sale", [storedCustomerId, saleData.customerId]);
       // Two updates of the same sale at once (the app's direct request and its sync retry) both
       // read the old status before either committed, so both took stock. Lock the row and read
       // the stored sale again: the second update then sees the first one's result.
@@ -735,6 +779,12 @@ export class SalesService {
         }),
       );
       if (!existing) throw new NotFoundException("Sale not found");
+      // An order that was never completed is in no year yet: only its new date counts
+      await assertYearOpen(
+        tx,
+        isStockedStatus(existing.status) ? existing.saleDate : null,
+        saleData.saleDate ?? existing.saleDate,
+      );
 
       const resolvedWarehouseId: number | null =
         saleData.warehouseId !== undefined && saleData.warehouseId !== null
@@ -779,10 +829,7 @@ export class SalesService {
           if (!product || product.deletedAt)
             throw new NotFoundException(`Product ${item.productId} not found`);
           const unit = resolveLineUnit(product, item);
-          const avgCost =
-            product.averageCost !== null && product.averageCost !== undefined
-              ? Number(product.averageCost)
-              : null;
+          const avgCost = stockUnitCost(product);
           resolvedItems.push({
             ...item,
             productId: prodId,
@@ -923,9 +970,10 @@ export class SalesService {
       if (saleData.grandTotal !== undefined)
         updateData.grandTotal = Number(saleData.grandTotal);
       if (shipping !== undefined) updateData.shipping = shipping;
-      if (saleData.paid !== undefined) updateData.paid = Number(saleData.paid);
       if (saleData.status !== undefined) updateData.status = saleData.status;
       if (saleData.notes !== undefined) updateData.notes = saleData.notes;
+      if (typeof saleData.isInterState === "boolean")
+        updateData.isInterState = saleData.isInterState;
       if (saleData.previousDue !== undefined)
         updateData.previousDue = Number(saleData.previousDue);
       if (saleData.advancePayment !== undefined)
@@ -959,109 +1007,101 @@ export class SalesService {
               `Customer ${saleData.customerId} not found`,
             );
           cId = cust.id;
+          if (
+            cId !== existing.customerId &&
+            typeof saleData.isInterState !== "boolean"
+          )
+            updateData.isInterState = await resolveInterState(
+              tx,
+              undefined,
+              cust.gstin,
+            );
         }
         updateData.customerId = cId;
       }
       if (saleData.saleDate !== undefined)
         updateData.saleDate = new Date(saleData.saleDate);
-
-      // Payment records follow the paid amount. Payments linked from elsewhere (customer advances,
-      // receipts from the Payments screen) are never edited here.
-      const targetPaid =
-        saleData.paid !== undefined
-          ? Number(saleData.paid)
-          : paymentAmount !== undefined
-            ? Number(paymentAmount)
-            : undefined;
-
-      if (targetPaid !== undefined) {
-        // paymentAmount alone is the same absolute target as paid; the sale must record it too
-        updateData.paid = targetPaid;
-        const allSalePayments = await tx.salePayment.findMany({
-          where: { saleId: targetSaleId, deletedAt: null },
-          include: { payment: true },
+      const billNo =
+        String(saleData.invoiceNumber ?? "").trim() || existing.invoiceNumber;
+      if (billNo !== existing.invoiceNumber) {
+        const used = await tx.sale.findFirst({
+          where: { invoiceNumber: billNo, id: { not: targetSaleId } },
+          select: { id: true },
         });
-        const isOwn = (sp: any) =>
-          !sp.payment || sp.payment.referenceNumber === existing.invoiceNumber;
-        const ownSalePayments = allSalePayments.filter(isOwn);
-        const otherLinked = allSalePayments.filter((sp: any) => !isOwn(sp));
-        const otherApplied = otherLinked.reduce(
-          (sum: number, sp: any) => sum + linkAmount(sp),
-          0,
-        );
-        // Those payments are not edited here, so paid cannot drop below them: the sale would
-        // show a larger due than the customer ledger.
-        if (targetPaid + 0.005 < otherApplied) {
-          throw new BadRequestException(
-            `Paid ${targetPaid.toFixed(2)} is less than the ${otherApplied.toFixed(2)} already received for this sale through other payments (advance / Payments screen). Edit or delete those payments instead.`,
+        if (used)
+          throw new ConflictException(
+            `Invoice number ${billNo} already exists`,
           );
-        }
-        const freshTarget = Math.max(
-          0,
-          Number((targetPaid - otherApplied).toFixed(2)),
-        );
-        const customerForPayment =
-          saleData.customerId !== undefined
-            ? updateData.customerId
-            : existing.customerId;
-
-        const softDeleteOwn = async (sp: any) => {
-          await tx.salePayment.delete({ where: { id: sp.id } });
-          if (sp.paymentId) {
-            await tx.payment
-              .update({
-                where: { id: sp.paymentId },
-                data: { deletedAt: new Date() },
-              })
-              .catch(() => {});
-          }
-        };
-
-        if (freshTarget <= 0) {
-          for (const sp of ownSalePayments) await softDeleteOwn(sp);
-        } else if (ownSalePayments.length > 0) {
-          const primarySp = ownSalePayments[0];
-          if (primarySp.paymentId) {
-            await tx.payment.update({
-              where: { id: primarySp.paymentId },
-              data: {
-                amount: freshTarget,
-                paymentMethod: paymentMethod
-                  ? normalizePaymentMethod(paymentMethod)
-                  : primarySp.payment?.paymentMethod || "CASH",
-                customerId: customerForPayment,
-                updatedAt: new Date(),
-              },
-            });
-            await tx.salePayment.update({
-              where: { id: primarySp.id },
-              data: { allocatedAmount: freshTarget },
-            });
-          }
-          for (let i = 1; i < ownSalePayments.length; i++)
-            await softDeleteOwn(ownSalePayments[i]);
-        } else {
-          const newPayment = await tx.payment.create({
-            data: {
-              paymentDate: new Date(),
-              amount: freshTarget,
-              paymentMethod: normalizePaymentMethod(paymentMethod),
-              referenceNumber: existing.invoiceNumber,
-              type: "receive",
-              customerId: customerForPayment,
-            },
-          });
-          await tx.salePayment.create({
-            data: {
-              saleId: targetSaleId,
-              paymentId: newPayment.id,
-              allocatedAmount: freshTarget,
-            },
-          });
-        }
+        updateData.invoiceNumber = billNo;
       }
 
-      // due / paymentStatus are always derived (audit SAL-03)
+      // Payments follow the edited sale. Payments linked from elsewhere (customer advances,
+      // receipts from the Payments screen) are never edited here, only un-linked when not needed.
+      const partyId: number | null =
+        updateData.customerId !== undefined
+          ? updateData.customerId
+          : (existing.customerId ?? null);
+      const partyChanged = partyId !== (existing.customerId ?? null);
+      const grandTotalNum = Number(
+        updateData.grandTotal ?? existing.grandTotal ?? 0,
+      );
+      const advanceClaimOf = (show: any, advance: any, total: number) =>
+        show ? Math.min(Math.max(0, Number(advance || 0)), total) : 0;
+      const storedAdvanceClaim = advanceClaimOf(
+        existing.showPreviousBalance,
+        existing.advancePayment,
+        Number(existing.grandTotal || 0),
+      );
+      const advanceClaim = advanceClaimOf(
+        updateData.showPreviousBalance ?? existing.showPreviousBalance,
+        updateData.advancePayment ?? existing.advancePayment,
+        grandTotalNum,
+      );
+
+      // A corrected previous balance moves the customer's balance by the difference to what the
+      // sale already shows, so sending the same edit again changes nothing.
+      let adjDelta = 0;
+      if (
+        partyId &&
+        canAdjustCustomerBalance(user) &&
+        Math.abs(Number(balanceAdjustment || 0)) > 0.001
+      ) {
+        const shown = (d: any) =>
+          Number(d.previousDue || 0) - Number(d.advancePayment || 0);
+        adjDelta = partyChanged
+          ? Number(balanceAdjustment)
+          : money(shown({ ...existing, ...updateData }) - shown(existing));
+      }
+      if (partyId && Math.abs(adjDelta) > 0.001) {
+        await recordBalanceAdjustment(tx, "sale", {
+          doc: existing,
+          partyId,
+          amount: adjDelta,
+        });
+      }
+
+      const payments = await loadDocumentPayments(
+        tx,
+        "sale",
+        existing,
+        existing.customerId,
+      );
+      const cash = resolveEditedCash({
+        kind: "sale",
+        cashReceived,
+        paid: saleData.paid ?? paymentAmount,
+        storedPaid: existing.paid,
+        payments,
+        documentCreatedAt: existing.createdAt,
+        advanceClaim,
+        storedAdvanceClaim,
+        partyChanged,
+      });
+      if (billNo !== existing.invoiceNumber) {
+        await renumberPayments(tx, "sale", existing, payments, partyId, billNo);
+      }
+      await moveBillMoney(tx, payments, existing.saleDate, updateData.saleDate);
+
       const returns = await tx.saleReturn.findMany({
         where: { saleId: targetSaleId, deletedAt: null },
         select: { totalAmount: true },
@@ -1070,22 +1110,31 @@ export class SalesService {
         (s: number, r: any) => s + Number(r.totalAmount || 0),
         0,
       );
-      const finalGrand =
-        updateData.grandTotal !== undefined
-          ? updateData.grandTotal
-          : Number(existing.grandTotal || 0);
-      const finalPaid =
-        updateData.paid !== undefined
-          ? updateData.paid
-          : Number(existing.paid || 0);
-      Object.assign(
-        updateData,
-        derivePaymentState(finalGrand, finalPaid, returned),
-      );
 
+      // The ledger must already see the new total, status and customer when payments are settled
+      await tx.sale.update({ where: { id: targetSaleId }, data: updateData });
+      const paid = await settleDocument(tx, "sale", {
+        doc: { ...existing, invoiceNumber: billNo },
+        payments,
+        partyId,
+        partyChanged,
+        billTotal: grandTotalNum - returned,
+        posted: isNewStocked,
+        cash,
+        advance:
+          partyChanged ||
+          Math.abs(adjDelta) > 0.001 ||
+          Math.abs(advanceClaim - storedAdvanceClaim) > 0.001
+            ? advanceClaim
+            : undefined,
+        paymentMethod,
+        paymentDate: moneyDate(updateData.saleDate ?? existing.saleDate),
+      });
+
+      // due / paymentStatus are always derived (audit SAL-03)
       const updated = await tx.sale.update({
         where: { id: targetSaleId },
-        data: updateData,
+        data: { paid, ...derivePaymentState(grandTotalNum, paid, returned) },
         include: this.saleInclude,
       });
 
@@ -1099,8 +1148,10 @@ export class SalesService {
         await recalculateCustomerBalance(tx, updateData.customerId);
       }
 
-      return this.formatSale(updated);
+      return updated;
     });
+    if (result) await attachCashReceived(this.prisma, "sale", [result]);
+    return this.formatSale(result);
   }
 
   async remove(id: any) {
@@ -1133,6 +1184,7 @@ export class SalesService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      await lockParties(tx, "sale", [existing.customerId]);
       // Claim the row first so two concurrent deletes cannot both reverse stock
       const claimed = await tx.sale.updateMany({
         where: { id: existing.id, deletedAt: null },
@@ -1140,6 +1192,9 @@ export class SalesService {
       });
       if (!claimed || claimed.count !== 1)
         throw new NotFoundException("Sale not found");
+      if (isStockedStatus(existing.status))
+        await assertYearOpen(tx, existing.saleDate);
+      await unlinkSourceDocument(tx, "quotation", existing.id);
 
       // 1. Restore stock only if this sale moved it, minus what returns already put back
       let targetWarehouseId = existing.warehouseId;
@@ -1215,9 +1270,10 @@ export class SalesService {
       if (tx.saleReturn?.findMany) {
         const returns: any[] = await tx.saleReturn.findMany({
           where: { saleId: existing.id, deletedAt: null },
-          select: { id: true, returnNumber: true },
+          select: { id: true, returnNumber: true, returnDate: true },
         });
         if (returns.length > 0) {
+          await assertYearOpen(tx, ...returns.map((r) => r.returnDate));
           const returnIds = returns.map((r) => r.id);
           await tx.saleReturn.updateMany({
             where: { id: { in: returnIds } },
@@ -1238,30 +1294,43 @@ export class SalesService {
         }
       }
 
-      // 3. Payments: soft-delete the receipt(s) taken with this sale; RELEASE (un-link) payments
-      //    linked from elsewhere so the customer keeps that credit.
-      if (tx.salePayment?.findMany) {
-        const salePayments: any[] = await tx.salePayment.findMany({
-          where: { saleId: existing.id, deletedAt: null },
-          include: { payment: true },
-        });
-        const isOwn = (sp: any) =>
-          !sp.payment || sp.payment.referenceNumber === existing.invoiceNumber;
-        const ownIds = salePayments.filter(isOwn).map((sp) => sp.paymentId);
-        const otherLinkIds = salePayments
-          .filter((sp) => !isOwn(sp))
-          .map((sp) => sp.id);
-
-        if (ownIds.length > 0) {
-          await voidPayments(tx, { id: { in: ownIds } });
-        }
-        if (otherLinkIds.length > 0 && tx.salePayment?.deleteMany) {
-          await tx.salePayment.deleteMany({
-            where: { id: { in: otherLinkIds } },
-          });
-        }
+      // 3. Payments: soft-delete the receipt(s) taken with this sale and its balance adjustment, and
+      //    take them off any older bill they also paid; RELEASE (un-link) payments linked from
+      //    elsewhere so the customer keeps that credit.
+      const payments = await loadDocumentPayments(
+        tx,
+        "sale",
+        existing,
+        existing.customerId,
+      );
+      const ownIds = payments.own.map((x) => x.payment.id);
+      const otherLinkIds = payments.others.map((l) => l.id);
+      const adjustments: any[] = (
+        (await tx.payment.findMany({
+          where: {
+            referenceNumber: existing.invoiceNumber,
+            customerId: existing.customerId ?? null,
+            paymentMethod: "adjustment",
+            deletedAt: null,
+          },
+        })) || []
+      ).filter(isAdjustment);
+      await releaseOtherDocuments(
+        tx,
+        "sale",
+        [...ownIds, ...adjustments.map((p) => p.id)],
+        existing.id,
+      );
+      if (ownIds.length > 0) {
+        await voidPayments(tx, { id: { in: ownIds } });
       }
-      if (existing.invoiceNumber && tx.payment?.updateMany) {
+      if (otherLinkIds.length > 0) {
+        await tx.salePayment.deleteMany({
+          where: { id: { in: otherLinkIds } },
+        });
+      }
+      if (existing.invoiceNumber) {
+        await assertYearOpen(tx, ...adjustments.map((p) => p.paymentDate));
         await tx.payment.updateMany({
           where: {
             referenceNumber: existing.invoiceNumber,
@@ -1280,6 +1349,18 @@ export class SalesService {
       }
 
       if (existing.customerId) {
+        // The money set free pays the customer's other open bills, like a new payment does
+        for (const l of payments.others) {
+          if (adjustments.some((p) => p.id === l.paymentId)) continue;
+          await allocateToOpenDocuments(
+            tx,
+            "sale",
+            existing.customerId,
+            l.paymentId,
+            linkAmount(l),
+            existing.id,
+          );
+        }
         await recalculateCustomerBalance(tx, existing.customerId);
       }
 

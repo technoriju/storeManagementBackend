@@ -1,3 +1,6 @@
+import { assertYearOpen } from "../../common/financial-year";
+import { moveAccount } from "./payment-account.helper";
+
 /**
  * Soft-delete payments that belong to a document being deleted, and undo their effect on any
  * bank / cash account they moved. Only rows not already deleted are touched, so it is safe to
@@ -16,20 +19,15 @@ export async function voidPayments(tx: any, where: any): Promise<number> {
     where: { ...where, deletedAt: null },
   });
   if (rows.length === 0) return 0;
+  await assertYearOpen(tx, ...rows.map((p) => p.paymentDate));
   for (const p of rows) {
-    if (p.bankAccountId && tx.bankAccount?.update) {
+    if (p.bankAccountId) {
       const t = String(p.type || "receive").toLowerCase();
       const effect =
         t === "receive" || t === "received"
           ? Number(p.amount)
           : -Number(p.amount);
-      await tx.bankAccount.update({
-        where: { id: p.bankAccountId },
-        data: {
-          currentBalance: { increment: -Number(effect.toFixed(2)) },
-          version: { increment: 1 },
-        },
-      });
+      await moveAccount(tx, p.bankAccountId, -effect, p.createdAt);
     }
   }
   await tx.payment.updateMany({

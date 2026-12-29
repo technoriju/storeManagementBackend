@@ -79,6 +79,16 @@ export class BrandsService {
       throw new NotFoundException(`Brand with ID ${id} not found`);
     }
 
+    // Like a unit: its products would lose their brand
+    const inUse = await this.prisma.product.count({
+      where: { brandId: id, deletedAt: null },
+    });
+    if (inUse > 0) {
+      throw new ConflictException(
+        `Brand "${item.name}" is used by ${inUse} product(s). Change their brand first.`,
+      );
+    }
+
     return this.prisma.brand.update({
       where: { id },
       data: {

@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Injectable,
   NotFoundException,
   ConflictException,
@@ -8,106 +9,47 @@ import {
   isStockedStatus,
   POSTED_STATUS_VALUES,
 } from "../inventory/stock-ledger.helper";
+import { assertYearOpen } from "../../common/financial-year";
+import {
+  assertMayChangeOpening,
+  ActingUser,
+} from "../../common/opening-balance";
+import { lockParties } from "../payments/allocation.helper";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateCustomerDto } from "./dto/create-customer.dto";
 import { UpdateCustomerDto } from "./dto/update-customer.dto";
 
+/**
+ * Balance of a customer = opening balance + bills - returns - payments.
+ *
+ * A bill's own previousDue / advancePayment only show what the balance was when it was printed.
+ * They are never read here: a correction of the balance is its own "adjustment" payment.
+ */
 export function calculateCustomerLedger(
   sales: any[],
   payments: any[],
   openingBalance: any = 0,
 ): number {
+  let balance = Number(openingBalance || 0);
+
   // Only posted documents (Completed / Received) are owed - same rule as stock (audit SAL-08)
-  const validSales = (sales || []).filter((d) => isStockedStatus(d.status));
-
-  // Sort sales chronologically by date/createdAt/id
-  const sortedSales = [...validSales].sort((a, b) => {
-    const timeA = new Date(a.createdAt || a.saleDate || 0).getTime();
-    const timeB = new Date(b.createdAt || b.saleDate || 0).getTime();
-    if (timeA !== timeB) return timeA - timeB;
-    return Number(a.id || 0) - Number(b.id || 0);
-  });
-
-  // Sort payments chronologically by date/createdAt/id
-  const sortedPayments = [...(payments || [])].sort((a, b) => {
-    const timeA = new Date(a.createdAt || a.paymentDate || 0).getTime();
-    const timeB = new Date(b.createdAt || b.paymentDate || 0).getTime();
-    if (timeA !== timeB) return timeA - timeB;
-    return Number(a.id || 0) - Number(b.id || 0);
-  });
-
-  const adjustmentRefs = new Set(
-    sortedPayments
-      .filter(
-        (p) =>
-          p.paymentMethod?.toLowerCase() === "adjustment" ||
-          p.method?.toLowerCase() === "adjustment",
-      )
-      .map((p) => String(p.referenceNumber || p.reference || ""))
-      .filter(Boolean),
-  );
-
-  // Opening balance carried in from before the system (audit PAY-04)
-  let runningBalance = Number(openingBalance || 0);
-  let pIdx = 0;
-
-  for (const s of sortedSales) {
-    const sTime = new Date(s.createdAt || s.saleDate || 0).getTime();
-
-    // Apply payments made before or at this sale
-    while (pIdx < sortedPayments.length) {
-      const p = sortedPayments[pIdx];
-      const pTime = new Date(p.createdAt || p.paymentDate || 0).getTime();
-      if (pTime < sTime) {
-        const amt = Number(p.amount || 0);
-        const t = (p.type || "receive").toLowerCase();
-        if (t === "receive" || t === "received" || t === "adjustment_credit") {
-          runningBalance -= amt;
-        } else if (t === "pay" || t === "paid" || t === "adjustment_debit") {
-          runningBalance += amt;
-        }
-        pIdx++;
-      } else {
-        break;
-      }
-    }
-
-    // Check for manual balance adjustment on sale if not already recorded in payments
-    const invNum = String(s.invoiceNumber || "");
-    if (Boolean(s.showPreviousBalance) && !adjustmentRefs.has(invNum)) {
-      const enteredPrev =
-        Number(s.previousDue || 0) - Number(s.advancePayment || 0);
-      const delta = enteredPrev - runningBalance;
-      if (Math.abs(delta) > 0.001) {
-        runningBalance += delta;
-      }
-    }
-
-    const gt = Number(s.grandTotal || s.total || 0);
-    let ret = 0;
-    if (s.returns && Array.isArray(s.returns)) {
-      ret = s.returns.reduce(
-        (sum: number, r: any) => sum + Number(r.totalAmount || 0),
-        0,
-      );
-    }
-    runningBalance += gt - ret;
+  for (const d of (sales || []).filter((x) => isStockedStatus(x.status))) {
+    const returned = (d.returns || []).reduce(
+      (sum: number, r: any) => sum + Number(r.totalAmount || 0),
+      0,
+    );
+    balance += Number(d.grandTotal || d.total || 0) - returned;
   }
 
-  // Apply remaining payments made after the last sale
-  while (pIdx < sortedPayments.length) {
-    const p = sortedPayments[pIdx];
-    const amt = Number(p.amount || 0);
-    const t = (p.type || "receive").toLowerCase();
-    if (t === "receive" || t === "received" || t === "adjustment_credit") {
-      runningBalance -= amt;
-    } else if (t === "pay" || t === "paid" || t === "adjustment_debit") {
-      runningBalance += amt;
-    }
-    pIdx++;
+  for (const p of payments || []) {
+    const type = String(p.type || "receive").toLowerCase();
+    if (["receive", "received", "adjustment_credit"].includes(type))
+      balance -= Number(p.amount || 0);
+    else if (["pay", "paid", "adjustment_debit"].includes(type))
+      balance += Number(p.amount || 0);
   }
 
-  return Number(runningBalance.toFixed(2));
+  return Number(balance.toFixed(2));
 }
 
 export async function recalculateCustomerBalance(
@@ -138,12 +80,7 @@ export async function recalculateCustomerBalance(
           id: true,
           invoiceNumber: true,
           status: true,
-          due: true,
-          paid: true,
           grandTotal: true,
-          previousDue: true,
-          advancePayment: true,
-          showPreviousBalance: true,
           saleDate: true,
           createdAt: true,
           returns: {
@@ -203,7 +140,7 @@ export class CustomersService {
     return { total: rows.length, changed };
   }
 
-  async create(createCustomerDto: CreateCustomerDto) {
+  async create(createCustomerDto: CreateCustomerDto, user?: ActingUser) {
     // Two real customers can share a name; only the same phone (or the same name with no phone
     // on either record, i.e. a retried request) is treated as the same customer (audit PAY-06).
     const phone = (createCustomerDto as any).phone
@@ -224,10 +161,14 @@ export class CustomersService {
       return existing;
     }
 
+    const openingBalance = createCustomerDto.openingBalance ?? 0;
+    if (openingBalance)
+      assertMayChangeOpening(user, "customers:adjust_balance");
     const created = await this.prisma.customer.create({
       data: {
         ...createCustomerDto,
-        outstandingBalance: 0,
+        openingBalance,
+        outstandingBalance: openingBalance,
       },
     });
     return created;
@@ -263,7 +204,11 @@ export class CustomersService {
     return item;
   }
 
-  async update(id: number, updateCustomerDto: UpdateCustomerDto) {
+  async update(
+    id: number,
+    updateCustomerDto: UpdateCustomerDto,
+    user?: ActingUser,
+  ) {
     const item = await this.prisma.customer.findFirst({
       where: { id, deletedAt: null },
     });
@@ -285,12 +230,26 @@ export class CustomersService {
       }
     }
 
-    await this.prisma.customer.update({
-      where: { id },
-      data: {
-        ...updateCustomerDto,
-        version: { increment: 1 },
-      },
+    const opening = updateCustomerDto.openingBalance ?? undefined;
+    const openingChanged =
+      opening !== undefined && opening !== Number(item.openingBalance || 0);
+    if (openingChanged)
+      assertMayChangeOpening(user, "customers:adjust_balance");
+
+    await this.prisma.$transaction(async (tx) => {
+      if (openingChanged) {
+        await lockParties(tx, "sale", [id]);
+        await assertYearOpen(tx, item.createdAt);
+      }
+      await tx.customer.update({
+        where: { id },
+        data: {
+          ...updateCustomerDto,
+          openingBalance: opening,
+          version: { increment: 1 },
+        },
+      });
+      if (openingChanged) await recalculateCustomerBalance(tx, id);
     });
 
     return this.findOne(id);
@@ -303,6 +262,14 @@ export class CustomersService {
 
     if (!item) {
       throw new NotFoundException(`Customer with ID ${id} not found`);
+    }
+
+    // Deleting the customer would make the open balance disappear from every list and report
+    const balance = Number(item.outstandingBalance || 0);
+    if (Math.abs(balance) >= 0.01) {
+      throw new BadRequestException(
+        `${item.name} has ${balance > 0 ? "a due" : "an advance"} of ₹${Math.abs(balance).toFixed(2)}. Settle it before deleting.`,
+      );
     }
 
     return this.prisma.customer.update({

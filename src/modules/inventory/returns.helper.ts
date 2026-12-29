@@ -15,6 +15,8 @@ const EPS = 0.0001;
  *   otherwise the base-unit rule (base = x 1, sub = / conversionRate).
  * - Value: a line's total may not exceed the original net value of the same stock quantity,
  *   and the return total may not exceed the sum of its lines.
+ * - Bill: all returns together may not exceed the bill total. A discount on the whole bill is not
+ *   in its lines, so returning them at line value gave back more than was billed (a false advance).
  */
 export async function resolveReturnLines(
   tx: any,
@@ -24,10 +26,18 @@ export async function resolveReturnLines(
     previousReturnLines: any[]; // with productUnit attached
     items: any[];
     totalAmount: number;
+    /** The bill the goods were on */
+    bill?: { grandTotal: any; shipping?: any };
   },
 ): Promise<any[]> {
-  const { label, originalLines, previousReturnLines, items, totalAmount } =
-    params;
+  const {
+    label,
+    originalLines,
+    previousReturnLines,
+    items,
+    totalAmount,
+    bill,
+  } = params;
 
   const origBase = new Map<string, number>();
   const origValue = new Map<string, number>();
@@ -36,6 +46,12 @@ export async function resolveReturnLines(
     origBase.set(k, (origBase.get(k) || 0) + lineBaseQuantity(l));
     origValue.set(k, (origValue.get(k) || 0) + Number(l.total || 0));
   }
+  // A tax on the whole bill is not in its lines either and comes back with the goods
+  const linesValue = [...origValue.values()].reduce((s, v) => s + v, 0);
+  const goodsValue =
+    Number(bill?.grandTotal || 0) - Number(bill?.shipping || 0);
+  const billFactor = linesValue > 0 ? Math.max(1, goodsValue / linesValue) : 1;
+
   const already = new Map<string, number>();
   for (const r of previousReturnLines) {
     const k = r.productId.toString();
@@ -92,7 +108,7 @@ export async function resolveReturnLines(
     // Value cap: original net value per stock unit
     const ob = origBase.get(k) || 0;
     const valuePerBase = ob > 0 ? (origValue.get(k) || 0) / ob : 0;
-    const maxValue = baseQuantity * valuePerBase;
+    const maxValue = baseQuantity * valuePerBase * billFactor;
     const lineTotal = Number(item.total || 0);
     if (lineTotal < 0 || Number(item.unitPrice || 0) < 0) {
       throw new BadRequestException(
@@ -128,6 +144,18 @@ export async function resolveReturnLines(
     throw new BadRequestException(
       `Return total ${Number(totalAmount).toFixed(2)} must be between 0 and the sum of its lines (${linesTotal.toFixed(2)})`,
     );
+  }
+  if (bill) {
+    const returnedBefore = previousReturnLines.reduce(
+      (s, r) => s + Number(r.total || 0),
+      0,
+    );
+    const left = Math.max(0, Number(bill.grandTotal || 0) - returnedBefore);
+    if (totalAmount > left + 0.05) {
+      throw new BadRequestException(
+        `Return total ${Number(totalAmount).toFixed(2)} is more than what is left of the bill (${left.toFixed(2)})`,
+      );
+    }
   }
   return resolved;
 }

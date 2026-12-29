@@ -86,6 +86,24 @@ export class CategoriesService {
       throw new NotFoundException(`Category with ID ${id} not found`);
     }
 
+    // Like a unit: products and sub categories would lose their category
+    const inUse = await this.prisma.product.count({
+      where: { categoryId: id, deletedAt: null },
+    });
+    if (inUse > 0) {
+      throw new ConflictException(
+        `Category "${category.name}" is used by ${inUse} product(s). Change their category first.`,
+      );
+    }
+    const subCategories = await this.prisma.subCategory.count({
+      where: { categoryId: id, deletedAt: null },
+    });
+    if (subCategories > 0) {
+      throw new ConflictException(
+        `Category "${category.name}" has ${subCategories} sub categories. Delete them or give them another category first.`,
+      );
+    }
+
     return this.prisma.category.update({
       where: { id },
       data: {
