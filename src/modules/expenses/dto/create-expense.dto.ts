@@ -33,6 +33,11 @@ export class CreateExpenseDto {
   @IsOptional()
   reference?: string;
 
+  @ApiPropertyOptional({ description: "Payment method (default Cash)" })
+  @IsString()
+  @IsOptional()
+  paymentMethod?: string;
+
   @ApiPropertyOptional({ description: "Branch ID" })
   @IsNumber()
   @IsOptional()
@@ -52,4 +57,9 @@ export class CreateExpenseDto {
   @IsString()
   @IsOptional()
   status?: string;
+
+  /** Stable id of this create on the device: a request sent again returns the saved record */
+  @IsOptional()
+  @IsString()
+  clientRequestId?: string;
 }

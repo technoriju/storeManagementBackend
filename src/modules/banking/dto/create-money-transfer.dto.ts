@@ -42,4 +42,9 @@ export class CreateMoneyTransferDto {
   @IsString()
   @IsOptional()
   deviceId?: string;
+
+  /** Stable id of this create on the device: a request sent again returns the saved record */
+  @IsOptional()
+  @IsString()
+  clientRequestId?: string;
 }

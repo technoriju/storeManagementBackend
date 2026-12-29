@@ -2,6 +2,7 @@ import { Injectable, BadRequestException, Logger } from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { Workbook, Row, CellValue } from "exceljs";
 import { ReportFiltersDto } from "./dto/report-filters.dto";
+import { findDefaultWarehouse } from "../inventory/stock-ledger.helper";
 
 export interface ProductImportResult {
   success: boolean;
@@ -251,7 +252,7 @@ export class ExcelService {
     await this.prisma.$transaction(
       async (tx) => {
         // Find default warehouse for stock balance updates
-        const defaultWarehouse = await tx.warehouse.findFirst();
+        const defaultWarehouse = await findDefaultWarehouse(tx);
 
         for (let rowNumber = 2; rowNumber <= worksheet.rowCount; rowNumber++) {
           const row = worksheet.getRow(rowNumber);

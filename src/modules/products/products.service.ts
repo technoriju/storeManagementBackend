@@ -1,8 +1,14 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateProductsDto } from "./dto/create-product.dto";
 import { UpdateProductsDto } from "./dto/update-product.dto";
+import { findDefaultWarehouse } from "../inventory/stock-ledger.helper";
 
 @Injectable()
 export class ProductsService {
@@ -119,6 +125,74 @@ export class ProductsService {
       baseUnitId,
       conversionRate,
     };
+  }
+
+  /** GST % typed on a product -> its tax rate row. undefined = not sent, null = no tax. */
+  private async resolveTaxRateId(dto: any): Promise<number | null | undefined> {
+    if (dto.taxRateId) return Number(dto.taxRateId);
+    if (dto.gst === undefined || dto.gst === null) return undefined;
+    const gst = Math.round(Number(dto.gst || 0) * 100) / 100;
+    if (!(gst > 0)) return null;
+    const existing = await this.prisma.taxRate.findFirst({
+      where: { igstRate: gst, deletedAt: null },
+    });
+    if (existing) return existing.id;
+    const created = await this.prisma.taxRate.create({
+      data: {
+        name: `GST ${gst}%`,
+        cgstRate: gst / 2,
+        sgstRate: gst / 2,
+        igstRate: gst,
+      },
+    });
+    return created.id;
+  }
+
+  /**
+   * What the database would refuse with an unreadable error: a category, brand or unit that does not
+   * exist, and an SKU or barcode of another product. `current` = the stored product of an edit.
+   */
+  private async checkReferences(data: any, current?: any) {
+    const name = data.name ?? current?.name;
+    for (const [field, model, label] of [
+      ["categoryId", "category", "category"],
+      ["subCategoryId", "subCategory", "sub category"],
+      ["brandId", "brand", "brand"],
+      ["baseUnitId", "unit", "unit"],
+    ]) {
+      const id = Number(data[field] || 0);
+      // A product keeps what it has, also when that was deleted in the meantime
+      if (!id || id === Number(current?.[field])) continue;
+      const found = await (this.prisma as any)[model].findFirst({
+        where: { id, deletedAt: null },
+      });
+      if (!found)
+        throw new BadRequestException(
+          `The ${label} chosen for "${name}" does not exist. Open the product and choose another ${label}.`,
+        );
+    }
+    for (const field of ["productCode", "sku", "barcode"]) {
+      const code = data[field];
+      if (!code || code === current?.[field]) continue;
+      const other = await this.prisma.product.findFirst({
+        where: {
+          [field]: code,
+          ...(current ? { id: { not: current.id } } : {}),
+        },
+      });
+      if (!other) continue;
+      if (!other.deletedAt)
+        throw new ConflictException(
+          `${field === "barcode" ? "Barcode" : "SKU"} ${code} already belongs to "${other.name}". Use another one for "${name}".`,
+        );
+      // A deleted product gives its codes free
+      await this.prisma.product.update({
+        where: { id: other.id },
+        data: {
+          [field]: field === "barcode" ? null : `${code}-DELETED-${other.id}`,
+        },
+      });
+    }
   }
 
   private mapMobileDtoToPrisma(dto: any, isUpdate = false) {
@@ -374,7 +448,11 @@ export class ProductsService {
       rawStock !== undefined && rawStock !== null && !isNaN(Number(rawStock))
         ? Number(rawStock)
         : 0;
+    if (initialQty < 0)
+      throw new BadRequestException("The opening stock cannot be negative");
     const data = this.mapMobileDtoToPrisma(dtoWithRelations, false);
+    await this.checkReferences(data);
+    data.taxRateId = await this.resolveTaxRateId(createProductsDto);
     if (data.subUnitId) {
       const validSub = await this.prisma.subUnit.findFirst({
         where: { id: Number(data.subUnitId), deletedAt: null },
@@ -383,22 +461,16 @@ export class ProductsService {
         data.subUnitId = null;
       }
     }
-    let product;
-    try {
-      product = await this.prisma.product.create({ data });
-    } catch (err: any) {
-      if (
-        err?.code === "P2002" ||
-        (err?.message && err.message.includes("Product_productCode_key"))
-      ) {
-        const uniqueSuffix = `-${Date.now().toString().slice(-4)}`;
-        data.productCode = `${data.productCode}${uniqueSuffix}`;
-        data.sku = `${data.sku || data.productCode}${uniqueSuffix}`;
-        product = await this.prisma.product.create({ data });
-      } else {
+    const product = await this.prisma.product
+      .create({ data })
+      .catch((err: any) => {
+        // Saved by someone else in the same moment
+        if (err?.code === "P2002")
+          throw new ConflictException(
+            `The SKU or barcode of "${data.name}" was just used for another product. Use another one.`,
+          );
         throw err;
-      }
-    }
+      });
     if (product.baseUnitId) {
       await this.ensureProductUnits(
         product.id,
@@ -409,9 +481,7 @@ export class ProductsService {
     }
     if (initialQty > 0) {
       try {
-        let warehouse = await this.prisma.warehouse.findFirst({
-          where: { deletedAt: null },
-        });
+        let warehouse = await findDefaultWarehouse(this.prisma);
         if (!warehouse) {
           warehouse = await this.prisma.warehouse.findFirst();
         }
@@ -600,9 +670,7 @@ export class ProductsService {
     }
 
     // Default warehouse for stock balance updates
-    let defaultWarehouse = await this.prisma.warehouse.findFirst({
-      where: { deletedAt: null },
-    });
+    let defaultWarehouse = await findDefaultWarehouse(this.prisma);
     if (!defaultWarehouse) {
       let branch =
         (await this.prisma.branch.findFirst({ where: { deletedAt: null } })) ||
@@ -795,6 +863,13 @@ export class ProductsService {
           item.openingStock ?? item.stockQuantity ?? item.stock,
           0,
         );
+        if (
+          purchasePrice < 0 ||
+          wholesalePrice < 0 ||
+          retailPrice < 0 ||
+          openingStock < 0
+        )
+          throw new Error("prices and opening stock cannot be negative");
         const lowStockLevel = toNum(
           item.lowStockLevel ?? item.lowStockThreshold,
           0,
@@ -816,6 +891,10 @@ export class ProductsService {
             deletedAt: null,
           },
         });
+        await this.checkReferences(
+          { name, sku, productCode, barcode, categoryId, brandId, baseUnitId },
+          existing || undefined,
+        );
 
         let savedProduct: any;
 
@@ -1000,6 +1079,7 @@ export class ProductsService {
           category: true,
           subCategory: true,
           brand: true,
+          taxRate: true,
           productUnits: { include: { unit: true } },
           stockBalances: true,
         },
@@ -1027,6 +1107,7 @@ export class ProductsService {
             ? Number(p.retailPrice)
             : 0,
         stockQuantity,
+        gst: Number(p.taxRate?.igstRate || 0),
         unitName: p.baseUnit?.name ?? null,
         baseUnitName: p.baseUnit?.name ?? null,
         brandName: p.brand?.name ?? null,
@@ -1063,6 +1144,7 @@ export class ProductsService {
         category: true,
         subCategory: true,
         brand: true,
+        taxRate: true,
         productUnits: { include: { unit: true } },
         stockBalances: true,
       },
@@ -1090,6 +1172,7 @@ export class ProductsService {
           ? Number(item.retailPrice)
           : 0,
       stockQuantity,
+      gst: Number(item.taxRate?.igstRate || 0),
       unitName: item.baseUnit?.name ?? null,
       baseUnitName: item.baseUnit?.name ?? null,
       brandName: item.brand?.name ?? null,
@@ -1099,11 +1182,13 @@ export class ProductsService {
   }
 
   async update(id: any, updateProductsDto: UpdateProductsDto) {
-    await this.findOne(id);
+    const current = await this.findOne(id);
     const data = this.mapMobileDtoToPrisma(
       updateProductsDto,
       true,
     ) as Prisma.ProductUncheckedUpdateInput;
+    await this.checkReferences(data, current);
+    data.taxRateId = await this.resolveTaxRateId(updateProductsDto);
     if (data.subUnitId) {
       const validSub = await this.prisma.subUnit.findFirst({
         where: { id: Number(data.subUnitId), deletedAt: null },

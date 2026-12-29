@@ -4,18 +4,25 @@ import {
   BadRequestException,
   Logger,
 } from "@nestjs/common";
+import { assertYearOpen } from "../../common/financial-year";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreatePaymentDto } from "./dto/create-payment.dto";
 import { UpdatePaymentDto } from "./dto/update-payment.dto";
 import { QueryPaymentsDto } from "./dto/query-payments.dto";
 import { recalculateCustomerBalance } from "../customers/customers.service";
 import { recalculateSupplierBalance } from "../suppliers/suppliers.service";
-import { POSTED_STATUS_VALUES } from "../inventory/stock-ledger.helper";
-import { derivePaymentState } from "../../common/money/document-totals";
-import { linkAmount } from "./allocation.helper";
+import {
+  allocateToOpenDocuments,
+  ledgerSide,
+  linkAmount,
+  lockParties,
+  money,
+  moveDocumentPaid,
+  PartyKind,
+  setLinkAllocation,
+} from "./allocation.helper";
 import { normalizePaymentMethod, normalizePaymentType } from "./payment-types";
-
-type DocKind = "sale" | "purchase";
+import { accountForMethod, moveAccount } from "./payment-account.helper";
 
 @Injectable()
 export class PaymentsService {
@@ -26,44 +33,6 @@ export class PaymentsService {
   // ---------------------------------------------------------------------------
   // Invoice helpers
   // ---------------------------------------------------------------------------
-
-  /** Re-derive due / status of a sale or purchase after its paid amount moved by `delta`. */
-  private async moveDocumentPaid(
-    tx: any,
-    kind: DocKind,
-    docId: bigint,
-    delta: number,
-  ) {
-    if (!delta) return;
-    const model = kind === "sale" ? tx.sale : tx.purchase;
-    const returnModel = kind === "sale" ? tx.saleReturn : tx.purchaseReturn;
-    const doc = await model.findUnique({ where: { id: docId } });
-    if (!doc) return;
-    const returns = returnModel?.findMany
-      ? await returnModel.findMany({
-          where:
-            kind === "sale"
-              ? { saleId: docId, deletedAt: null }
-              : { purchaseId: docId, deletedAt: null },
-          select: { totalAmount: true },
-        })
-      : [];
-    const returned = (returns || []).reduce(
-      (a: number, r: any) => a + Number(r.totalAmount || 0),
-      0,
-    );
-    const paid = Math.max(
-      0,
-      Number((Number(doc.paid || 0) + delta).toFixed(2)),
-    );
-    await model.update({
-      where: { id: docId },
-      data: {
-        paid,
-        ...derivePaymentState(Number(doc.grandTotal || 0), paid, returned),
-      },
-    });
-  }
 
   /** Active links of a payment to sales and purchases. */
   private async linksOf(tx: any, paymentId: bigint) {
@@ -78,30 +47,15 @@ export class PaymentsService {
     return [
       ...sale.map((l: any) => ({
         ...l,
-        kind: "sale" as DocKind,
+        kind: "sale" as PartyKind,
         docId: l.saleId,
       })),
       ...purchase.map((l: any) => ({
         ...l,
-        kind: "purchase" as DocKind,
+        kind: "purchase" as PartyKind,
         docId: l.purchaseId,
       })),
     ];
-  }
-
-  private async setLinkAllocation(tx: any, link: any, amount: number) {
-    const model = link.kind === "sale" ? tx.salePayment : tx.purchasePayment;
-    if (amount <= 0) {
-      await model.update({
-        where: { id: link.id },
-        data: { deletedAt: new Date() },
-      });
-    } else {
-      await model.update({
-        where: { id: link.id },
-        data: { allocatedAmount: amount },
-      });
-    }
   }
 
   /**
@@ -125,92 +79,66 @@ export class PaymentsService {
       let shortfall = Number((totalAlloc - newAmount).toFixed(2));
       for (let i = 0; i < links.length && shortfall > 0; i++) {
         const cut = Math.min(shortfall, allocs[i]);
-        await this.setLinkAllocation(
+        await setLinkAllocation(
           tx,
+          links[i].kind,
           links[i],
           Number((allocs[i] - cut).toFixed(2)),
         );
-        await this.moveDocumentPaid(tx, links[i].kind, links[i].docId, -cut);
+        await moveDocumentPaid(tx, links[i].kind, links[i].docId, -cut);
         shortfall = Number((shortfall - cut).toFixed(2));
       }
-    } else if (
-      newAmount > oldAmount &&
-      links.length === 1 &&
-      (links[0].allocatedAmount === null ||
-        links[0].allocatedAmount === undefined)
-    ) {
-      // Legacy single link meaning "the whole payment pays this invoice": keep that meaning
-      const delta = Number((newAmount - oldAmount).toFixed(2));
-      await this.setLinkAllocation(tx, links[0], newAmount);
-      await this.moveDocumentPaid(tx, links[0].kind, links[0].docId, delta);
     }
-    // A larger payment with explicit allocations: the extra stays unallocated (customer credit)
   }
 
   /**
-   * Allocate a new payment to the party's unpaid POSTED invoices, oldest first (audit PAY-03).
-   * The invoice row is updated atomically (`due >= alloc` guard) so two payments arriving at the
-   * same time cannot both take the same due. The payment row itself is never modified.
+   * More money on an existing payment pays the bills it is already on first, then the party's
+   * oldest open bills. The rest stays unallocated (credit).
    */
-  private async allocate(
+  private async allocateIncrease(
     tx: any,
-    kind: DocKind,
-    partyId: number,
-    paymentId: bigint,
-    amount: number,
+    payment: any,
+    oldAmount: number,
+    increase: number,
   ) {
-    const model = kind === "sale" ? tx.sale : tx.purchase;
-    const docs = await model.findMany({
-      where: {
-        ...(kind === "sale"
-          ? { customerId: partyId }
-          : { supplierId: partyId }),
-        deletedAt: null,
-        status: { in: POSTED_STATUS_VALUES },
-        due: { gt: 0 },
-      },
-      orderBy: [{ id: "asc" }],
-    });
-
-    let remaining = Number(Number(amount).toFixed(2));
-    for (const d of docs) {
-      if (remaining <= 0) break;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const fresh =
-          attempt === 0 ? d : await model.findUnique({ where: { id: d.id } });
-        const due = Number(fresh?.due || 0);
-        if (due <= 0) break;
-        const alloc = Math.min(due, remaining);
-        const res = await model.updateMany({
-          where: { id: d.id, due: { gte: alloc } },
-          data: { paid: { increment: alloc }, due: { decrement: alloc } },
-        });
-        if (res.count === 1) {
-          const after = await model.findUnique({ where: { id: d.id } });
-          const paidNow = Number(after?.paid || 0);
-          const dueNow = Number(after?.due || 0);
-          await model.update({
-            where: { id: d.id },
-            data: {
-              paymentStatus:
-                dueNow <= 0 ? "Paid" : paidNow > 0 ? "Partial" : "Unpaid",
-            },
-          });
-          if (kind === "sale") {
-            await tx.salePayment.create({
-              data: { saleId: d.id, paymentId, allocatedAmount: alloc },
-            });
-          } else {
-            await tx.purchasePayment.create({
-              data: { purchaseId: d.id, paymentId, allocatedAmount: alloc },
-            });
-          }
-          remaining = Number((remaining - alloc).toFixed(2));
-          break;
-        }
-      }
+    let left = money(increase);
+    for (const l of await this.linksOf(tx, payment.id)) {
+      const doc = await ledgerSide(tx, l.kind).doc.findUnique({
+        where: { id: l.docId },
+      });
+      const add = Math.max(0, Math.min(left, Number(doc?.due || 0)));
+      // Also fixes the amount of a legacy link, which means "the whole payment"
+      await setLinkAllocation(
+        tx,
+        l.kind,
+        l,
+        linkAmount(l, { amount: oldAmount }) + add,
+      );
+      await moveDocumentPaid(tx, l.kind, l.docId, add);
+      left = money(left - add);
     }
-    // Anything left stays unallocated on the same payment = advance / credit
+    await this.allocate(tx, payment, left);
+  }
+
+  /** Allocate money of a receipt / supplier payment to the party's open bills, oldest first. */
+  private async allocate(tx: any, payment: any, amount: number) {
+    const type = normalizePaymentType(payment.type);
+    if (payment.customerId && type === "receive")
+      await allocateToOpenDocuments(
+        tx,
+        "sale",
+        payment.customerId,
+        payment.id,
+        amount,
+      );
+    if (payment.supplierId && type === "pay")
+      await allocateToOpenDocuments(
+        tx,
+        "purchase",
+        payment.supplierId,
+        payment.id,
+        amount,
+      );
   }
 
   // ---------------------------------------------------------------------------
@@ -219,21 +147,6 @@ export class PaymentsService {
 
   private bankEffect(type: string | null | undefined, amount: number) {
     return normalizePaymentType(type) === "receive" ? amount : -amount;
-  }
-
-  private async moveBank(
-    tx: any,
-    bankAccountId: number | null | undefined,
-    delta: number,
-  ) {
-    if (!bankAccountId || !delta) return;
-    await tx.bankAccount.update({
-      where: { id: bankAccountId },
-      data: {
-        currentBalance: { increment: Number(delta.toFixed(2)) },
-        version: { increment: 1 },
-      },
-    });
   }
 
   private async requireBankAccount(tx: any, id: any): Promise<number | null> {
@@ -313,6 +226,9 @@ export class PaymentsService {
 
     try {
       return await this.prisma.$transaction(async (tx) => {
+        await lockParties(tx, "sale", [customerId]);
+        await lockParties(tx, "purchase", [supplierId]);
+        await assertYearOpen(tx, date);
         const resolvedCustomerId = await this.requireParty(
           tx,
           "customer",
@@ -323,7 +239,9 @@ export class PaymentsService {
           "supplier",
           supplierId,
         );
-        const resolvedBankId = await this.requireBankAccount(tx, bankAccountId);
+        const resolvedBankId =
+          (await this.requireBankAccount(tx, bankAccountId)) ??
+          (await accountForMethod(tx, resolvedMethod));
 
         const created = await tx.payment.create({
           data: {
@@ -341,30 +259,22 @@ export class PaymentsService {
           include: { customer: true, supplier: true },
         });
 
-        await this.moveBank(
+        await moveAccount(
           tx,
           resolvedBankId,
           this.bankEffect(resolvedType, Number(amount)),
         );
 
-        if (resolvedCustomerId && resolvedType === "receive") {
-          await this.allocate(
-            tx,
-            "sale",
-            resolvedCustomerId,
-            created.id,
-            Number(amount),
-          );
-        }
-        if (resolvedSupplierId && resolvedType === "pay") {
-          await this.allocate(
-            tx,
-            "purchase",
-            resolvedSupplierId,
-            created.id,
-            Number(amount),
-          );
-        }
+        await this.allocate(
+          tx,
+          {
+            id: created.id,
+            type: resolvedType,
+            customerId: resolvedCustomerId,
+            supplierId: resolvedSupplierId,
+          },
+          Number(amount),
+        );
 
         if (resolvedCustomerId)
           await recalculateCustomerBalance(tx, resolvedCustomerId);
@@ -465,6 +375,9 @@ export class PaymentsService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      await lockParties(tx, "sale", [before.customerId, data.customerId]);
+      await lockParties(tx, "purchase", [before.supplierId, data.supplierId]);
+      await assertYearOpen(tx, before.paymentDate, data.paymentDate);
       if (data.customerId !== undefined)
         data.customerId = await this.requireParty(
           tx,
@@ -482,6 +395,12 @@ export class PaymentsService {
           tx,
           data.bankAccountId,
         );
+      else if (
+        (before as any).bankAccountId &&
+        data.paymentMethod !== undefined &&
+        data.paymentMethod !== before.paymentMethod
+      )
+        data.bankAccountId = await accountForMethod(tx, data.paymentMethod);
 
       const updated = await tx.payment.update({
         where: { id: BigInt(id) },
@@ -495,25 +414,42 @@ export class PaymentsService {
         },
       });
 
-      if (data.amount !== undefined) {
-        await this.adjustLinkedDocuments(
+      const oldAmount = Number(before.amount || 0);
+      const newAmount = data.amount ?? oldAmount;
+      const moved =
+        (data.customerId !== undefined &&
+          data.customerId !== (before.customerId ?? null)) ||
+        (data.supplierId !== undefined &&
+          data.supplierId !== (before.supplierId ?? null)) ||
+        (data.type !== undefined &&
+          data.type !== normalizePaymentType(before.type));
+      if (moved) {
+        // Another party or direction: it stops paying the old bills and pays the new party's
+        await this.adjustLinkedDocuments(tx, BigInt(id), oldAmount, 0);
+        await this.allocate(tx, updated, newAmount);
+      } else if (newAmount > oldAmount) {
+        await this.allocateIncrease(
           tx,
-          BigInt(id),
-          Number(before.amount || 0),
-          Number(data.amount),
+          updated,
+          oldAmount,
+          newAmount - oldAmount,
         );
+      } else if (newAmount < oldAmount) {
+        await this.adjustLinkedDocuments(tx, BigInt(id), oldAmount, newAmount);
       }
 
       // Bank: undo the old effect, apply the new one
-      await this.moveBank(
+      await moveAccount(
         tx,
         (before as any).bankAccountId,
         -this.bankEffect(before.type, Number(before.amount || 0)),
+        before.createdAt,
       );
-      await this.moveBank(
+      await moveAccount(
         tx,
         updated.bankAccountId,
         this.bankEffect(updated.type, Number(updated.amount || 0)),
+        before.createdAt,
       );
 
       const customerIds = new Set<number>();
@@ -532,6 +468,8 @@ export class PaymentsService {
   async remove(id: bigint | number) {
     const payment = await this.findOne(id);
     return this.prisma.$transaction(async (tx) => {
+      await lockParties(tx, "sale", [payment.customerId]);
+      await lockParties(tx, "purchase", [payment.supplierId]);
       // Claim the row so a double delete cannot reverse the invoices twice
       const claimed = await tx.payment.updateMany({
         where: { id: BigInt(id), deletedAt: null },
@@ -539,6 +477,7 @@ export class PaymentsService {
       });
       if (!claimed || claimed.count !== 1)
         throw new NotFoundException(`Payment with ID ${id} not found`);
+      await assertYearOpen(tx, payment.paymentDate);
 
       // The invoices this payment was paying are no longer paid by it
       await this.adjustLinkedDocuments(
@@ -547,10 +486,11 @@ export class PaymentsService {
         Number(payment.amount || 0),
         0,
       );
-      await this.moveBank(
+      await moveAccount(
         tx,
         (payment as any).bankAccountId,
         -this.bankEffect(payment.type, Number(payment.amount || 0)),
+        payment.createdAt,
       );
 
       if (payment.customerId) {

@@ -306,6 +306,7 @@ export class ReportsController {
           { header: "Tax Total", key: "taxTotal", width: 14 },
           { header: "Discount", key: "discountTotal", width: 14 },
           { header: "Grand Total", key: "grandTotal", width: 16 },
+          { header: "Returned", key: "returnedAmount", width: 14 },
           { header: "Paid", key: "paidAmount", width: 14 },
           { header: "Due", key: "dueAmount", width: 14 },
         ];
@@ -324,6 +325,7 @@ export class ReportsController {
           { header: "Tax Total", key: "taxTotal", width: 14 },
           { header: "Discount", key: "discountTotal", width: 14 },
           { header: "Grand Total", key: "grandTotal", width: 16 },
+          { header: "Returned", key: "returnedAmount", width: 14 },
           { header: "Paid", key: "paidAmount", width: 14 },
           { header: "Due", key: "dueAmount", width: 14 },
         ];
@@ -336,7 +338,7 @@ export class ReportsController {
         title = "Profit_Report";
         columns = [
           { header: "Invoice #", key: "invoiceNumber", width: 18 },
-          { header: "Date", key: "saleDate", width: 22 },
+          { header: "Date", key: "date", width: 22 },
           { header: "Customer", key: "customerName", width: 25 },
           { header: "Revenue", key: "revenue", width: 16 },
           { header: "Cost (COGS)", key: "estimatedCost", width: 16 },
@@ -388,6 +390,7 @@ export class ReportsController {
           { header: "GSTIN", key: "gstin", width: 18 },
           { header: "Credit Limit", key: "creditLimit", width: 14 },
           { header: "Total Billed", key: "totalBilled", width: 16 },
+          { header: "Total Returned", key: "totalReturned", width: 16 },
           { header: "Total Paid", key: "totalPaid", width: 16 },
           { header: "Outstanding", key: "outstandingBalance", width: 16 },
         ];
@@ -403,6 +406,7 @@ export class ReportsController {
           { header: "Phone", key: "phone", width: 16 },
           { header: "GSTIN", key: "gstin", width: 18 },
           { header: "Total Purchased", key: "totalPurchased", width: 16 },
+          { header: "Total Returned", key: "totalReturned", width: 16 },
           { header: "Total Paid", key: "totalPaid", width: 16 },
           {
             header: "Outstanding Payable",
@@ -449,6 +453,7 @@ export class ReportsController {
       case "gst-summary": {
         title = "GST_Summary";
         columns = [
+          { header: "Type", key: "type", width: 18 },
           { header: "Invoice #", key: "invoiceNumber", width: 18 },
           { header: "Date", key: "date", width: 22 },
           { header: "Party Name", key: "partyName", width: 25 },
@@ -552,6 +557,7 @@ export class ReportsController {
           { header: "Taxable (Rs)", key: "taxableAmount", width: 14 },
           { header: "Tax (Rs)", key: "taxAmount", width: 14 },
           { header: "Grand Total", key: "grandTotal", width: 16 },
+          { header: "Returned", key: "returnedAmount", width: 14 },
           { header: "Paid", key: "paidAmount", width: 14 },
           { header: "Due", key: "dueAmount", width: 14 },
           { header: "Payment Mode", key: "paymentMethod", width: 16 },

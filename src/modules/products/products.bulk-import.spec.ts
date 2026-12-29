@@ -76,6 +76,7 @@ describe("ProductsService.bulkImport opening stock", () => {
   it("creates balance and OPENING_STOCK movement together for a new product", async () => {
     const prisma = makePrisma({
       warehouse: { findFirst: jest.fn().mockResolvedValue({ id: 1 }) },
+      unit: { findFirst: jest.fn().mockResolvedValue({ id: 3 }) },
       product: {
         findFirst: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockResolvedValue({

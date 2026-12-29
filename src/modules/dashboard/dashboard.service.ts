@@ -1,6 +1,11 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import {
+  POSTED_STATUS_VALUES,
+  stockUnitCost,
+} from "../inventory/stock-ledger.helper";
+import { ReportsService } from "../reports/reports.service";
+import {
   DashboardMetricsDto,
   ChartPointDto,
   RecentSaleItemDto,
@@ -17,7 +22,10 @@ export class DashboardService {
   private cache: Map<string, CachedMetrics> = new Map();
   private readonly CACHE_TTL_MS = 5000; // 5-second cache for instant sub-5ms repeated loads
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly reports: ReportsService,
+  ) {}
 
   async getMetrics(
     branchId?: number,
@@ -44,6 +52,13 @@ export class DashboardService {
       targetDate = new Date(yr, mo, da, 12, 0, 0);
     }
 
+    // Local calendar day (toISOString would give yesterday east of UTC)
+    const dayOf = (d: Date | string) => {
+      const x = new Date(d);
+      return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
+    };
+    const dayKey = dayOf(targetDate);
+
     // Local day window
     const localStart = new Date(yr, mo, da, 0, 0, 0, 0);
     const localEnd = new Date(yr, mo, da, 23, 59, 59, 999);
@@ -62,10 +77,10 @@ export class DashboardService {
     const sevenDaysAgo = new Date(todayStart);
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
 
-    // 6 months ago (start of month) from target date
-    const sixMonthsAgo = new Date(
+    // 12 months (from the start of the first one) up to the target date
+    const yearStart = new Date(
       targetDate.getFullYear(),
-      targetDate.getMonth() - 5,
+      targetDate.getMonth() - 11,
       1,
       0,
       0,
@@ -80,7 +95,7 @@ export class DashboardService {
         todaySalesAgg,
         todayPurchasesAgg,
         todayExpensesAgg,
-        todayCogsAgg,
+        todayProfit,
         totalSalesAgg,
         totalPurchasesAgg,
         totalSalesReturnAgg,
@@ -89,6 +104,7 @@ export class DashboardService {
         totalSuppliers,
         totalProducts,
         customersOutstandingAgg,
+        walkInDueAgg,
         recentSalesRaw,
         weeklySalesRaw,
         weeklyPurchasesRaw,
@@ -98,16 +114,13 @@ export class DashboardService {
         lowStockCount,
         customerSalesGroups,
       ] = await Promise.all([
-        // 1. Today's sales (matching saleDate or createdAt in window)
+        // 1. Today's sales (by bill date, like the sales report)
         this.prisma.sale
           .aggregate({
             where: {
               ...branchFilter,
-              OR: [
-                { saleDate: { gte: todayStart, lte: todayEnd } },
-                { createdAt: { gte: todayStart, lte: todayEnd } },
-              ],
-              status: { not: "CANCELLED" },
+              saleDate: { gte: todayStart, lte: todayEnd },
+              status: { in: POSTED_STATUS_VALUES },
               deletedAt: null,
             },
             _sum: { grandTotal: true },
@@ -118,16 +131,13 @@ export class DashboardService {
             return { _sum: { grandTotal: 0 }, _count: { id: 0 } };
           }),
 
-        // 2. Today's purchases (matching purchaseDate or createdAt)
+        // 2. Today's purchases (by bill date)
         this.prisma.purchase
           .aggregate({
             where: {
               ...branchFilter,
-              OR: [
-                { purchaseDate: { gte: todayStart, lte: todayEnd } },
-                { createdAt: { gte: todayStart, lte: todayEnd } },
-              ],
-              status: { not: "CANCELLED" },
+              purchaseDate: { gte: todayStart, lte: todayEnd },
+              status: { in: POSTED_STATUS_VALUES },
               deletedAt: null,
             },
             _sum: { grandTotal: true },
@@ -137,15 +147,12 @@ export class DashboardService {
             return { _sum: { grandTotal: 0 } };
           }),
 
-        // 3. Today's expenses (matching expenseDate or createdAt)
+        // 3. Today's expenses (by expense date)
         this.prisma.expense
           .aggregate({
             where: {
               ...branchFilter,
-              OR: [
-                { expenseDate: { gte: todayStart, lte: todayEnd } },
-                { createdAt: { gte: todayStart, lte: todayEnd } },
-              ],
+              expenseDate: { gte: todayStart, lte: todayEnd },
               deletedAt: null,
             },
             _sum: { amount: true },
@@ -155,53 +162,26 @@ export class DashboardService {
             return { _sum: { amount: 0 } };
           }),
 
-        // 4. Today's COGS for profit (comparing sales items with purchase price)
-        this.prisma.saleItem
-          .findMany({
-            where: {
-              deletedAt: null,
-              sale: {
-                ...branchFilter,
-                OR: [
-                  { saleDate: { gte: todayStart, lte: todayEnd } },
-                  { createdAt: { gte: todayStart, lte: todayEnd } },
-                ],
-                status: { not: "CANCELLED" },
-                deletedAt: null,
-              },
-            },
-            select: {
-              quantity: true,
-              unitPrice: true,
-              total: true,
-              productUnitId: true,
-              productUnit: { select: { conversionFactor: true } },
-              product: {
-                select: {
-                  purchasePrice: true,
-                  conversionRate: true,
-                  defaultSalesUnitId: true,
-                  prices: {
-                    where: { priceType: "PURCHASE" },
-                    select: { price: true, productUnitId: true },
-                  },
-                  purchaseItems: {
-                    take: 1,
-                    orderBy: { id: "desc" },
-                    select: { unitPrice: true },
-                  },
-                },
-              },
-            },
+        // 4. Today's cost and profit, from the profit report so both always agree
+        this.reports
+          .getProfitReport({
+            startDate: dayKey,
+            endDate: dayKey,
+            branchId: branchId as any,
+            limit: 1,
           })
-          .catch(() => []),
+          .then((r) => r.summary)
+          .catch((e) => {
+            this.logger.warn(`Failed today profit: ${e.message}`);
+            return null;
+          }),
 
         // 5. Total all-time sales
         this.prisma.sale
           .aggregate({
             where: {
               ...branchFilter,
-              status: { not: "CANCELLED" },
+              status: { in: POSTED_STATUS_VALUES },
               deletedAt: null,
             },
             _sum: { grandTotal: true },
@@ -213,7 +193,7 @@ export class DashboardService {
           .aggregate({
             where: {
               ...branchFilter,
-              status: { not: "CANCELLED" },
+              status: { in: POSTED_STATUS_VALUES },
               deletedAt: null,
             },
             _sum: { grandTotal: true },
@@ -260,10 +240,23 @@ export class DashboardService {
         // 12. Outstanding balance
         this.prisma.customer
           .aggregate({
-            where: { deletedAt: null },
+            // Dues only: one customer's advance does not lower what the others owe
+            where: { deletedAt: null, outstandingBalance: { gt: 0 } },
             _sum: { outstandingBalance: true },
           })
           .catch(() => ({ _sum: { outstandingBalance: 0 } })),
+
+        // 12b. Unpaid bills without a customer are in nobody's balance
+        this.prisma.sale
+          .aggregate({
+            where: {
+              customerId: null,
+              status: { in: POSTED_STATUS_VALUES },
+              deletedAt: null,
+            },
+            _sum: { due: true },
+          })
+          .catch(() => ({ _sum: { due: 0 } })),
 
         // 13. Recent 5 sales
         this.prisma.sale
@@ -293,7 +286,7 @@ export class DashboardService {
             where: {
               ...branchFilter,
               saleDate: { gte: sevenDaysAgo },
-              status: { not: "CANCELLED" },
+              status: { in: POSTED_STATUS_VALUES },
               deletedAt: null,
             },
             select: { saleDate: true, grandTotal: true },
@@ -306,10 +299,10 @@ export class DashboardService {
             where: {
               ...branchFilter,
               purchaseDate: { gte: sevenDaysAgo },
-              status: { not: "CANCELLED" },
+              status: { in: POSTED_STATUS_VALUES },
               deletedAt: null,
             },
-            select: { purchaseDate: true, grandTotal: true },
+            select: { purchaseDate: true, createdAt: true, grandTotal: true },
           })
           .catch(() => []),
 
@@ -318,8 +311,8 @@ export class DashboardService {
           .findMany({
             where: {
               ...branchFilter,
-              saleDate: { gte: sixMonthsAgo },
-              status: { not: "CANCELLED" },
+              saleDate: { gte: yearStart },
+              status: { in: POSTED_STATUS_VALUES },
               deletedAt: null,
             },
             select: { saleDate: true, grandTotal: true },
@@ -331,8 +324,8 @@ export class DashboardService {
           .findMany({
             where: {
               ...branchFilter,
-              purchaseDate: { gte: sixMonthsAgo },
-              status: { not: "CANCELLED" },
+              purchaseDate: { gte: yearStart },
+              status: { in: POSTED_STATUS_VALUES },
               deletedAt: null,
             },
             select: { purchaseDate: true, grandTotal: true },
@@ -342,25 +335,23 @@ export class DashboardService {
         // 18. Stock balances for current stock value
         this.prisma.stockBalance
           .findMany({
+            where: { product: { deletedAt: null, isActive: true } },
             select: {
               quantity: true,
-              product: { select: { purchasePrice: true } },
+              product: { select: { averageCost: true, purchasePrice: true } },
             },
           })
           .catch(() => []),
 
-        // 19. Low stock product count
-        this.prisma.product
-          .count({
-            where: {
-              deletedAt: null,
-              stockBalances: {
-                some: {
-                  quantity: { lte: 5 },
-                },
-              },
-            },
+        // 19. Low stock product count (stock of all warehouses together)
+        this.prisma.stockBalance
+          .groupBy({
+            by: ["productId"],
+            where: { product: { deletedAt: null } },
+            _sum: { quantity: true },
+            having: { quantity: { _sum: { lte: 5 } } },
           })
+          .then((rows) => rows.length)
           .catch(() => 0),
 
         // 20. Customer repeat purchase distribution
@@ -370,7 +361,7 @@ export class DashboardService {
             where: {
               ...branchFilter,
               customerId: { not: null },
-              status: { not: "CANCELLED" },
+              status: { in: POSTED_STATUS_VALUES },
               deletedAt: null,
             },
             _count: { id: true },
@@ -383,90 +374,18 @@ export class DashboardService {
       const todayPurchases = Number(todayPurchasesAgg._sum?.grandTotal || 0);
       const expenses = Number(todayExpensesAgg._sum?.amount || 0);
 
-      // Calculate COGS and profit based on sales items vs purchase price
-      let todayCogs = 0;
-      for (const item of todayCogsAgg) {
-        const qty = Number(item.quantity || 0);
-
-        // Find purchase price
-        let purchasePrice = null;
-        if (item.productUnitId && item.product?.prices?.length) {
-          const match = item.product.prices.find(
-            (p) => String(p.productUnitId) === String(item.productUnitId),
-          );
-          if (match && match.price !== null) {
-            purchasePrice = Number(match.price);
-          }
-        }
-
-        if (
-          purchasePrice === null &&
-          item.product?.purchasePrice !== null &&
-          item.product?.purchasePrice !== undefined
-        ) {
-          const basePp = Number(item.product.purchasePrice);
-          if (basePp > 0) {
-            purchasePrice = basePp;
-          }
-        }
-
-        if (purchasePrice === null && item.product?.prices?.length) {
-          const anyPp = item.product.prices.find((p) => p.price !== null);
-          if (anyPp) {
-            purchasePrice = Number(anyPp.price);
-          }
-        }
-
-        if (purchasePrice === null && item.product?.purchaseItems?.length) {
-          const lastPur = item.product.purchaseItems[0];
-          if (lastPur?.unitPrice !== null && lastPur?.unitPrice !== undefined) {
-            purchasePrice = Number(lastPur.unitPrice);
-          }
-        }
-
-        let unitCost = purchasePrice !== null ? purchasePrice : 0;
-
-        // Apply unit conversion factor
-        if (item.productUnit?.conversionFactor) {
-          const factor = Number(item.productUnit.conversionFactor);
-          if (factor > 0 && factor !== 1) {
-            unitCost = unitCost * factor;
-          }
-        }
-
-        // Subunit auto-detection when product has conversionRate > 1 (e.g. 1 Box = 20 Pcs, 1 Kg = 1000 Grams)
-        const convRate = Number(item.product?.conversionRate || 1);
-        if (convRate > 1) {
-          const subCost = unitCost / convRate;
-          const soldUnitPrice = Number(item.unitPrice || 0);
-          if (
-            (item.productUnitId &&
-              item.product?.defaultSalesUnitId &&
-              String(item.productUnitId) ===
-                String(item.product.defaultSalesUnitId)) ||
-            (soldUnitPrice > 0 &&
-              (soldUnitPrice < unitCost * 0.6 ||
-                (soldUnitPrice <= subCost * 3 && unitCost > subCost)))
-          ) {
-            unitCost = subCost;
-          }
-        }
-
-        todayCogs += qty * unitCost;
-      }
-      todayCogs = Math.round(todayCogs * 100) / 100;
-
-      // Profit on sales compared with purchase price (Gross Profit)
-      const profit = Math.round((todaySales - todayCogs) * 100) / 100;
+      // Revenue without tax and net of returns, less cost of goods
+      const todayCogs = todayProfit?.costOfGoodsSold || 0;
+      const profit = todayProfit?.grossProfit || 0;
       const netProfit = Math.round((profit - expenses) * 100) / 100;
       const profitMargin =
-        todaySales > 0 ? Math.round((profit / todaySales) * 100 * 10) / 10 : 0;
+        Math.round((todayProfit?.grossProfitMargin || 0) * 10) / 10;
 
       // Calculate Stock Value
       let currentStockValue = 0;
       for (const sb of stockBalances) {
         const qty = Number(sb.quantity || 0);
-        const cost = Number(sb.product?.purchasePrice || 0);
+        const cost = stockUnitCost(sb.product) ?? 0;
         currentStockValue += qty * cost;
       }
 
@@ -491,9 +410,7 @@ export class DashboardService {
         customerName: s.customer?.name || "Walk-in Customer",
         total: Number(s.grandTotal || 0),
         paymentStatus: s.paymentStatus || "Paid",
-        date: s.saleDate
-          ? new Date(s.saleDate).toISOString().split("T")[0]
-          : new Date(s.createdAt).toISOString().split("T")[0],
+        date: dayOf(s.saleDate || s.createdAt),
       }));
 
       // Hourly Data for Today (8 am, 10 am, 12 pm, 2 pm, 4 pm, 6 pm, 8 pm)
@@ -506,19 +423,30 @@ export class DashboardService {
         { label: "6 pm", sales: 0, purchase: 0 },
         { label: "8 pm", sales: 0, purchase: 0 },
       ];
+      const hourSlot = (d: Date | string) =>
+        hourlySalesData[
+          Math.min(6, Math.max(0, Math.floor((new Date(d).getHours() - 7) / 2)))
+        ];
+      for (const s of weeklySalesRaw) {
+        if (dayOf(s.saleDate) === dayKey)
+          hourSlot(s.saleDate).sales += Number(s.grandTotal || 0);
+      }
+      // A purchase date has no time of day, so the time it was entered is used
+      for (const p of weeklyPurchasesRaw) {
+        if (dayOf(p.purchaseDate) === dayKey)
+          hourSlot(p.createdAt).purchase += Number(p.grandTotal || 0);
+      }
 
       // Weekly Data (last 7 days)
       const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
       const weeklyMap = new Map<string, { sales: number; purchase: number }>();
       for (let i = 6; i >= 0; i--) {
-        const d = new Date(todayStart);
-        d.setDate(d.getDate() - i);
-        const key = d.toISOString().split("T")[0];
+        const key = dayOf(new Date(yr, mo, da - i));
         weeklyMap.set(key, { sales: 0, purchase: 0 });
       }
 
       for (const s of weeklySalesRaw) {
-        const key = new Date(s.saleDate).toISOString().split("T")[0];
+        const key = dayOf(s.saleDate);
         const entry = weeklyMap.get(key);
         if (entry) {
           entry.sales += Number(s.grandTotal || 0);
@@ -526,7 +454,7 @@ export class DashboardService {
       }
 
       for (const p of weeklyPurchasesRaw) {
-        const key = new Date(p.purchaseDate).toISOString().split("T")[0];
+        const key = dayOf(p.purchaseDate);
         const entry = weeklyMap.get(key);
         if (entry) {
           entry.purchase += Number(p.grandTotal || 0);
@@ -536,15 +464,13 @@ export class DashboardService {
       const weeklySalesData: ChartPointDto[] = Array.from(
         weeklyMap.entries(),
       ).map(([key, val]) => {
-        const d = new Date(key);
         return {
-          label: dayNames[d.getDay()],
+          label: dayNames[new Date(`${key}T12:00:00`).getDay()],
           sales: Math.round(val.sales),
           purchase: Math.round(val.purchase),
         };
       });
 
-      // Monthly Data (last 6 months)
       const monthNames = [
         "Jan",
         "Feb",
@@ -559,11 +485,34 @@ export class DashboardService {
         "Nov",
         "Dec",
       ];
+      // Daily data (last 30 days)
+      const dailyMap = new Map<
+        string,
+        { label: string; sales: number; purchase: number }
+      >();
+      for (let i = 29; i >= 0; i--) {
+        const d = new Date(yr, mo, da - i);
+        dailyMap.set(dayOf(d), {
+          label: `${d.getDate()} ${monthNames[d.getMonth()]}`,
+          sales: 0,
+          purchase: 0,
+        });
+      }
+      for (const s of monthlySalesRaw) {
+        const entry = dailyMap.get(dayOf(s.saleDate));
+        if (entry) entry.sales += Number(s.grandTotal || 0);
+      }
+      for (const p of monthlyPurchasesRaw) {
+        const entry = dailyMap.get(dayOf(p.purchaseDate));
+        if (entry) entry.purchase += Number(p.grandTotal || 0);
+      }
+
+      // Monthly data (last 12 months)
       const monthlyMap = new Map<
         string,
         { label: string; sales: number; purchase: number }
       >();
-      for (let i = 5; i >= 0; i--) {
+      for (let i = 11; i >= 0; i--) {
         const d = new Date(
           targetDate.getFullYear(),
           targetDate.getMonth() - i,
@@ -595,23 +544,28 @@ export class DashboardService {
         }
       }
 
-      const monthlySalesData: ChartPointDto[] = Array.from(
-        monthlyMap.values(),
-      ).map((m) => ({
-        label: m.label,
-        sales: Math.round(m.sales),
-        purchase: Math.round(m.purchase),
-      }));
+      const points = (
+        map: Map<string, { label: string; sales: number; purchase: number }>,
+      ): ChartPointDto[] =>
+        Array.from(map.values()).map((m) => ({
+          label: m.label,
+          sales: Math.round(m.sales),
+          purchase: Math.round(m.purchase),
+        }));
+      const dailySalesData = points(dailyMap);
+      const yearlySalesData = points(monthlyMap);
 
       const metrics: DashboardMetricsDto = {
-        selectedDate: dateStr || todayStart.toISOString().split("T")[0],
+        selectedDate: dayKey,
         todaySales: Math.round(todaySales * 100) / 100,
         todayPurchases: Math.round(todayPurchases * 100) / 100,
         todayCogs,
         currentStockValue: Math.round(currentStockValue * 100) / 100,
         outstanding:
           Math.round(
-            Number(customersOutstandingAgg._sum?.outstandingBalance || 0) * 100,
+            (Number(customersOutstandingAgg._sum?.outstandingBalance || 0) +
+              Number(walkInDueAgg._sum?.due || 0)) *
+              100,
           ) / 100,
         profit,
         netProfit,
@@ -637,7 +591,9 @@ export class DashboardService {
         recentSales,
         hourlySalesData,
         weeklySalesData,
-        monthlySalesData,
+        monthlySalesData: yearlySalesData.slice(-6),
+        dailySalesData,
+        yearlySalesData,
         customerDistribution: {
           firstTime,
           returnCount,

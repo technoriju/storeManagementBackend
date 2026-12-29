@@ -64,7 +64,16 @@ export class SubUnitsService {
   }
 
   async remove(id: number) {
-    await this.findOne(id);
+    const item = await this.findOne(id);
+    // Like a unit: products sold in this sub unit would lose it with their next edit
+    const inUse = await this.prisma.product.count({
+      where: { subUnitId: id, deletedAt: null },
+    });
+    if (inUse > 0) {
+      throw new ConflictException(
+        `Sub unit "${item.name}" is used by ${inUse} product(s). Change their sub unit first.`,
+      );
+    }
     return this.prisma.subUnit.update({
       where: { id },
       data: { deletedAt: new Date(), version: { increment: 1 } },

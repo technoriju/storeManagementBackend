@@ -2,7 +2,9 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
 } from "@nestjs/common";
+import { assertYearOpen } from "../../common/financial-year";
 import { PrismaService } from "../../infrastructure/data-access/prisma/prisma.service";
 import { CreateSaleReturnDto } from "./dto/create-sale-return.dto";
 import { recalculateCustomerBalance } from "../customers/customers.service";
@@ -21,30 +23,52 @@ import {
   resolveReturnLines,
 } from "../inventory/returns.helper";
 import { derivePaymentState } from "../../common/money/document-totals";
+import { lockParties } from "../payments/allocation.helper";
+import {
+  loadDocumentPayments,
+  moneyDate,
+  payFromFreeCredit,
+  settleDocument,
+} from "../payments/settlement.helper";
+import {
+  accountForMethod,
+  moveAccount,
+} from "../payments/payment-account.helper";
 import { normalizePaymentMethod } from "../payments/payment-types";
+import { voidPayments } from "../payments/payment-void.helper";
 
 @Injectable()
 export class SaleReturnsService {
   constructor(private prisma: PrismaService) {}
 
-  /** Recalculate due / paymentStatus of the parent sale from the active returns. */
-  private async refreshSaleDue(tx: any, saleId: bigint) {
+  /**
+   * Bring paid / due of the parent sale in line with its active returns. Money the bill no longer
+   * needs becomes the customer's credit (or pays an older bill), except what was refunded in cash.
+   */
+  private async refreshSaleDue(tx: any, saleId: bigint, refunded = 0) {
     const sale = await tx.sale.findUnique({ where: { id: saleId } });
     if (!sale) return;
     const allReturns = await tx.saleReturn.findMany({
       where: { saleId, deletedAt: null },
       select: { totalAmount: true },
     });
-    const totalReturned = allReturns.reduce(
+    const returned = allReturns.reduce(
       (sum: number, r: any) => sum + Number(r.totalAmount || 0),
       0,
     );
-    const state = derivePaymentState(
-      Number(sale.grandTotal || 0),
-      Number(sale.paid || 0),
-      totalReturned,
-    );
-    await tx.sale.update({ where: { id: saleId }, data: state });
+    const grandTotal = Number(sale.grandTotal || 0);
+    const paid = await settleDocument(tx, "sale", {
+      doc: sale,
+      payments: await loadDocumentPayments(tx, "sale", sale, sale.customerId),
+      partyId: sale.customerId ?? null,
+      billTotal: grandTotal - returned,
+      posted: isStockedStatus(sale.status),
+      refunded,
+    });
+    await tx.sale.update({
+      where: { id: saleId },
+      data: { paid, ...derivePaymentState(grandTotal, paid, returned) },
+    });
   }
 
   async create(createDto: CreateSaleReturnDto) {
@@ -102,6 +126,8 @@ export class SaleReturnsService {
     try {
       return await this.prisma.$transaction(
         async (tx) => {
+          await lockParties(tx, "sale", [sale.customerId]);
+          await assertYearOpen(tx, returnData.returnDate);
           const originalSaleItems = await tx.saleItem.findMany({
             where: { saleId: saleIdBigInt, deletedAt: null },
             include: { productUnit: true },
@@ -122,6 +148,7 @@ export class SaleReturnsService {
             previousReturnLines: previousReturnItems,
             items,
             totalAmount,
+            bill: sale,
           });
 
           const saleReturn = await tx.saleReturn.create({
@@ -183,9 +210,12 @@ export class SaleReturnsService {
 
           // Cash handed back to the customer is recorded, so the cash book matches (audit RET-04)
           if (refund > 0) {
+            const bankAccountId = await accountForMethod(tx, refundMethod);
+            await moveAccount(tx, bankAccountId, -refund);
             await tx.payment.create({
               data: {
-                paymentDate: new Date(),
+                bankAccountId,
+                paymentDate: moneyDate(returnData.returnDate),
                 amount: refund,
                 paymentMethod: normalizePaymentMethod(refundMethod),
                 referenceNumber: returnNumber,
@@ -196,7 +226,7 @@ export class SaleReturnsService {
             });
           }
 
-          await this.refreshSaleDue(tx, saleIdBigInt);
+          await this.refreshSaleDue(tx, saleIdBigInt, refund);
 
           if (sale.customerId) {
             await recalculateCustomerBalance(tx, sale.customerId);
@@ -212,6 +242,11 @@ export class SaleReturnsService {
           where: { clientRequestId, deletedAt: null },
         });
         if (winner) return this.findOne(winner.id);
+        if (String(err?.meta?.target ?? "").includes("returnNumber")) {
+          throw new ConflictException(
+            `Return number ${returnNumber} already exists`,
+          );
+        }
       }
       throw err;
     }
@@ -245,6 +280,7 @@ export class SaleReturnsService {
   async remove(id: bigint) {
     const item = await this.findOne(id);
     return this.prisma.$transaction(async (tx) => {
+      await lockParties(tx, "sale", [item.sale?.customerId]);
       // Claim the row first so two concurrent deletes cannot both reverse stock (audit RET-05)
       const claimed = await tx.saleReturn.updateMany({
         where: { id, deletedAt: null },
@@ -252,6 +288,7 @@ export class SaleReturnsService {
       });
       if (!claimed || claimed.count !== 1)
         throw new NotFoundException("Sale return not found");
+      await assertYearOpen(tx, item.returnDate);
       await tx.saleReturnItem.updateMany({
         where: { saleReturnId: id },
         data: { deletedAt: new Date() },
@@ -294,19 +331,25 @@ export class SaleReturnsService {
       }
 
       // Refund recorded for this return goes with it
-      if (item.returnNumber && tx.payment?.updateMany) {
-        await tx.payment.updateMany({
-          where: {
-            referenceNumber: item.returnNumber,
-            customerId: item.sale?.customerId ?? null,
-            type: "pay",
-            deletedAt: null,
-          },
-          data: { deletedAt: new Date() },
+      if (item.returnNumber) {
+        await voidPayments(tx, {
+          referenceNumber: item.returnNumber,
+          customerId: item.sale?.customerId ?? null,
+          type: "pay",
         });
       }
 
       await this.refreshSaleDue(tx, item.saleId);
+      // The bill is owed in full again: credit the return had given is used on it first
+      if (item.sale?.customerId) {
+        await payFromFreeCredit(
+          tx,
+          "sale",
+          item.sale.customerId,
+          item.saleId,
+          Number(item.totalAmount || 0),
+        );
+      }
 
       if (item.sale?.customerId) {
         await recalculateCustomerBalance(tx, item.sale.customerId);
